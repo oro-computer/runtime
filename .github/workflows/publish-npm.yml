@@ -152,7 +152,7 @@ jobs:
             exclude_android: true
             exclude_ios: false
           - package: darwin-arm64
-            os: macos-14
+            os: macos-15
             runtime_artifact_id: macos-arm64-ios-sdk
             runtime_archive_ext: tar.gz
             build_android: false
@@ -194,14 +194,6 @@ jobs:
 
       - name: Check qualification and npm lifecycle before native packaging
         run: node --test test/unit/editor-test-tools.test.js test/unit/qualification-paths.test.js test/unit/native-language-launch.test.js test/unit/npm-fixture.test.js test/unit/npm-smoke-scripts.test.js test/unit/language-server-session.test.js test/unit/language-server-editing.test.js
-
-      - name: Select Swift 6 toolchain on macOS 14
-        if: matrix.os == 'macos-14'
-        shell: bash
-        run: |
-          oro_editor_developer_dir=/Applications/Xcode_16.2.app/Contents/Developer
-          test -d "$oro_editor_developer_dir"
-          echo "DEVELOPER_DIR=$oro_editor_developer_dir" >> "$GITHUB_ENV"
 
       - name: Setup Java for Android editor qualification
         if: ${{ matrix.build_android }}

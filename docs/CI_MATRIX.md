@@ -55,7 +55,7 @@ immediately afterward builds and smoke-tests those exact platform outputs.
 | Android x86_64 | `ubuntu-24.04` | x86_64 | Android x86_64 | 24; Emulator tests |
 | Android arm64-v8a | `ubuntu-24.04` | x86_64 | Android arm64-v8a | 24; build and CLI smoke test |
 | macOS x64 | `macos-15-intel` | x86_64 | none | 24; build and CLI smoke test |
-| macOS + iOS arm64 | `macos-14` | arm64 | arm64 iOS Simulator library | 24; macOS and Simulator tests |
+| macOS + iOS arm64 | `macos-15` | arm64 | arm64 iOS Simulator library | 24; macOS and Simulator tests |
 | Windows x64 | `windows-2022` | x86_64 | none | 24; Windows desktop and child-process tests |
 
 The Linux x64 integration lane runs `npm test`, `npm run test:child-process`,

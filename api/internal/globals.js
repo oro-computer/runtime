@@ -24,10 +24,11 @@ export class GlobalsRegistry {
 }
 
 const registry = getTopRegistry()
-const RuntimeReadyPromiseResolvers = Promise.withResolvers()
-
-registry.register('RuntimeReadyPromiseResolvers', RuntimeReadyPromiseResolvers)
-registry.register('RuntimeReadyPromise', RuntimeReadyPromiseResolvers.promise)
+if (registry.global === globalThis) {
+  const resolvers = Promise.withResolvers()
+  registry.register('RuntimeReadyPromiseResolvers', resolvers)
+  registry.register('RuntimeReadyPromise', resolvers.promise)
+}
 
 function getTopRegistry () {
   try {

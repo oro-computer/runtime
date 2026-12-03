@@ -1262,15 +1262,13 @@ hooks.onReady(async () => {
   }
 })
 
-// symbolic globals
-// Queued response bodies form a runtime-wide ordered transport. Fetch one body
-// at a time because the native bridge exposes a single response queue shared
-// by the top-level scope and all workers.
-globals.register('RuntimeQueuedResponses', new RuntimeQueuedResponses())
-globals.register(
-  'RuntimeExecution',
-  new asyncHooks.CoreAsyncResource('RuntimeExecution')
-)
+// Same-origin frames share the registry. Keep native event delivery and the
+// ordered response queue in the window that owns the bridge.
+const ownsRegistry = globals.global === globalThis
+if (ownsRegistry) {
+  globals.register('RuntimeQueuedResponses', new RuntimeQueuedResponses())
+  globals.register('RuntimeExecution', new asyncHooks.CoreAsyncResource('RuntimeExecution'))
+}
 
 // prevent further construction if this class is indirectly referenced
 RuntimeQueuedResponses.prototype.constructor = IllegalConstructor
@@ -1281,7 +1279,7 @@ Object.defineProperty(globalThis, '__globals', {
 })
 
 ipc.send('platform.event', 'runtimeinit').then(() => {
-  globals.get('RuntimeReadyPromiseResolvers')?.resolve()
+  if (ownsRegistry) globals.get('RuntimeReadyPromiseResolvers')?.resolve()
 }, reportError)
 
 export default {

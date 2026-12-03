@@ -34,7 +34,7 @@ jobs:
       fail-fast: false
       matrix:
         # Windows C/C++ language-server support is deferred for this release.
-        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-14, macos-15-intel]
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
@@ -42,13 +42,6 @@ jobs:
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: 24.x
-      - name: Select Swift 6 toolchain on macOS 14
-        if: matrix.os == 'macos-14'
-        shell: bash
-        run: |
-          oro_editor_developer_dir=/Applications/Xcode_16.2.app/Contents/Developer
-          test -d "$oro_editor_developer_dir"
-          echo "DEVELOPER_DIR=$oro_editor_developer_dir" >> "$GITHUB_ENV"
       - name: Install pinned native language backends
         shell: bash
         run: node bin/install-editor-test-tools.js "$RUNNER_TEMP/editor-tools"

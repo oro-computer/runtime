@@ -2490,12 +2490,12 @@ test('CI covers every supported host and mobile target family', () => {
     'ubuntu-24.04',
     'ubuntu-24.04-arm',
     'macos-15-intel',
-    'macos-14',
+    'macos-15',
     'windows-2022'
   ]) {
     assert.match(
       workflow,
-      new RegExp(runner.replaceAll('.', '\\.')),
+      new RegExp(`runs[-_]on: ${runner.replaceAll('.', '\\.')}$`, 'm'),
       `CI should include ${runner}`
     )
   }

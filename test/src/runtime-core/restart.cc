@@ -106,13 +106,13 @@ namespace oro::Tests {
       auto event = changed.get_future();
       std::atomic<bool> delivered = false;
       loop.start();
-      watcher->start([&](const auto&, const auto&, const auto&) {
-        if (!delivered.exchange(true)) {
-          changed.set_value();
-        }
-      });
-      // start() queues handle setup before this write on the same loop.
-      loop.dispatch([filename]() {
+      loop.dispatch([&]() {
+        watcher->start([&](const auto&, const auto&, const auto&) {
+          if (!delivered.exchange(true)) {
+            changed.set_value();
+          }
+        });
+        // A client can write as soon as the watch request is acknowledged.
         std::ofstream(filename, std::ios::app).put('b');
       });
       t.assert(event.wait_for(std::chrono::seconds(2)) == std::future_status::ready,

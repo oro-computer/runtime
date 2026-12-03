@@ -39,6 +39,10 @@ test('Bluetooth container policy compares the declared and committed origins', t
 test('Bluetooth revokes a session when a new base URL changes the delegated origin', async t => {
   if (!(navigator.bluetooth instanceof Bluetooth)) return t.pass('engine supplies Web Bluetooth')
   const { request } = await import('oro:ipc')
+  const { get } = await import('oro:internal/globals')
+  const queue = get('RuntimeQueuedResponses')
+  const execution = get('RuntimeExecution')
+  const ready = get('RuntimeReadyPromise')
   const parent = document.createElement('iframe')
   const loaded = new Promise(resolve => parent.addEventListener('load', resolve, { once: true }))
   parent.srcdoc = '<!doctype html><title>Bluetooth frame owner</title>'
@@ -70,6 +74,9 @@ test('Bluetooth revokes a session when a new base URL changes the delegated orig
   } finally {
     parent.remove()
   }
+  t.equal(get('RuntimeQueuedResponses'), queue, 'removing a frame preserves the parent response queue')
+  t.equal(get('RuntimeExecution'), execution, 'native callbacks retain the parent execution scope')
+  t.equal(get('RuntimeReadyPromise'), ready, 'frame startup preserves the parent readiness promise')
 })
 
 test('Bluetooth validates requests before discovery', async t => {

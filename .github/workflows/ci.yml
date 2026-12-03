@@ -482,7 +482,7 @@ jobs:
             windows: false
           - name: macOS + iOS arm64
             id: macos-ios-arm64
-            runs_on: macos-14
+            runs_on: macos-15
             release_support: ios
             apple_mobile_targets: arm64-iPhoneSimulator
             build_android: false

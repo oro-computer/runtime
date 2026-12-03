@@ -150,7 +150,7 @@ namespace oro::runtime::filesystem {
       this->watchedPaths.push_back(path);
     }
 
-    this->loop->dispatch([this]() mutable {
+    const auto startHandles = [this]() {
       for (const auto &path : this->watchedPaths) {
         const bool exists = this->handles.contains(path);
         auto context = &this->contexts[path];
@@ -226,7 +226,15 @@ namespace oro::runtime::filesystem {
           }
         }
       }
-    });
+    };
+
+    // FS::watch runs on the loop and acknowledges registration when start returns.
+    if (this->loop->isOnLoopThread() && this->loop->started()) {
+      startHandles();
+    } else if (!this->loop->dispatch(startHandles)) {
+      this->watchedPaths.clear();
+      return false;
+    }
 
     this->isRunning = true;
     return true;
