@@ -38,6 +38,7 @@ struct Loop {
 };
 
 struct Services {
+  bool pause () { return true; }
   bool stop () { return true; }
   bool start () { return true; }
 };

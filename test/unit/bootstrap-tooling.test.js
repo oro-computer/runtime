@@ -1467,8 +1467,13 @@ test('Windows runtime builds avoid incompatible headers and archives', () => {
   )
   assert.match(
     bluetooth,
-    /decltype\(&BluetoothGATTGetCharacteristicValue\)[\s\S]*BluetoothGATTGetCharacteristicValue[\s\S]*bthLeUuidToGuid[\s\S]*bthLeUuidEqualsGuid/,
-    'the Windows Bluetooth backend should derive dynamic API types from the SDK and normalize GATT UUIDs'
+    /decltype\(&BluetoothGATTGetCharacteristicValue\)[\s\S]*GetProcAddress\(fns\.mod, "BluetoothGATTGetCharacteristicValue"\)/,
+    'the Windows Bluetooth backend should load the GATT read function with its SDK type'
+  )
+  assert.match(
+    bluetooth,
+    /return guidToString\(bthLeUuidToGuid\(uuid\)\)/,
+    'short and long GATT UUIDs should pass through GUID normalization before formatting'
   )
   assert.doesNotMatch(
     bluetooth,

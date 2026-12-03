@@ -18,7 +18,7 @@ function walk (directory, extension) {
 test('literal public IPC calls have native route handlers', () => {
   const calls = new Map()
   const callPattern =
-    /\bipc\s*\.\s*(?:send|sendSync|request|write)\s*\(\s*['"]([^'"]+)['"]/g
+    /\b(?:ipc\s*\.\s*(?:send|sendSync|request|write)|requestBluetooth|attributeList)\s*\(\s*['"]([^'"]+)['"]/g
   const routeMapPattern = /const ROUTES\s*=\s*(?:Object\.freeze\s*\()?\s*\{([\s\S]*?)\}\s*\)?/g
   const routeValuePattern = /:\s*['"]([^'"]+)['"]/g
 
@@ -53,6 +53,14 @@ test('literal public IPC calls have native route handlers', () => {
     const table = /for\s*\(const auto& (\w+)\s*:\s*\{([\s\S]*?)\}\s*\)\s*\{\s*router->map\(\1\.first/g
     for (const match of source.matchAll(table)) {
       for (const entry of match[2].matchAll(/std::pair\s*\{\s*"([^"]+)"/g)) routes.add(entry[1].toLowerCase())
+    }
+    const prefixedSet = /for\s*\(const auto& (\w+)\s*:\s*(\w+)\)\s*\{\s*router\.map\(String\("([^"]+)"\)\s*\+\s*\1\s*,/g
+    for (const [, , setName, prefix] of source.matchAll(prefixedSet)) {
+      const entries = source.match(new RegExp(`\\bstd::set<String>\\s+${setName}\\s*\\{([^{}]*)\\};`))
+      assert.ok(entries, `Missing native route set ${setName} in ${filename}`)
+      for (const [, suffix] of entries[1].matchAll(/"([^"]+)"/g)) {
+        routes.add((prefix + suffix).toLowerCase())
+      }
     }
   }
 

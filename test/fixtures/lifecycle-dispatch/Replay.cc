@@ -15,7 +15,7 @@ using Mutex = std::recursive_mutex;
 using UniqueLock = std::unique_lock<Mutex>;
 
 // Exercise the shared lifecycle methods without an OS window or service backend.
-// Stop fails immediately where a real service would wait on the paused loop.
+// Pausing services fails immediately where a real service would wait on the loop.
 struct Loop {
   bool suspended = false;
   bool paused () const { return this->suspended; }
@@ -31,14 +31,14 @@ struct Loop {
 
 struct Services {
   Loop& loop;
-  int stops = 0;
+  int pauses = 0;
   int starts = 0;
 
-  bool stop () {
+  bool pause () {
     if (this->loop.paused()) {
-      throw std::runtime_error("Service shutdown cannot wait on a paused loop");
+      throw std::runtime_error("Pausing services cannot wait on a paused loop");
     }
-    ++this->stops;
+    ++this->pauses;
     return true;
   }
 
@@ -101,11 +101,11 @@ int main () {
   Runtime runtime;
   assert(runtime.pause());
   assert(runtime.pause());
-  assert(runtime.services.stops == 1);
+  assert(runtime.services.pauses == 1);
   assert(runtime.loop.paused());
   assert(runtime.resume());
   assert(runtime.pause());
-  assert(runtime.services.stops == 2);
+  assert(runtime.services.pauses == 2);
 
   // A restore supersedes an earlier pause that has not reached the UI queue.
   App restored;
@@ -113,7 +113,7 @@ int main () {
   restored.resume();
   restored.drain();
   assert(!restored.runtime.loop.paused());
-  assert(restored.runtime.services.stops == 0);
+  assert(restored.runtime.services.pauses == 0);
 
   // Concurrent native notifications can post their callbacks in a different
   // order from their state transitions. Both pauses still see the latest state.
@@ -125,7 +125,7 @@ int main () {
   std::swap(minimized.pending[1], minimized.pending[2]);
   minimized.drain();
   assert(minimized.runtime.loop.paused());
-  assert(minimized.runtime.services.stops == 1);
+  assert(minimized.runtime.services.pauses == 1);
   assert(minimized.runtime.services.starts == 0);
 
   // The same ordering must preserve a final restore rather than applying
@@ -136,7 +136,7 @@ int main () {
   std::swap(minimized.pending[1], minimized.pending[2]);
   minimized.drain();
   assert(!minimized.runtime.loop.paused());
-  assert(minimized.runtime.services.stops == 1);
+  assert(minimized.runtime.services.pauses == 1);
   assert(minimized.runtime.services.starts == 1);
 
   // The desktop default continues to emit every explicit action.

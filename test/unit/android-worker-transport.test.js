@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs'
 import vm from 'node:vm'
 
 const source = readFileSync(new URL('../../api/internal/init.js', import.meta.url), 'utf8')
-const start = source.indexOf('    const preload = `')
+const start = source.indexOf('    const workerType =')
 const end = source.indexOf('\n    const objectURL =', start)
 assert.ok(start >= 0 && end > start)
 const origin = 'https://computer.oro.runtime.tests'
@@ -14,12 +14,12 @@ function createPreload (token) {
     JSON,
     URL,
     __oroNativeBridgeToken: token,
+    __oroUSBDocument: 'parent-document',
     __args: { client: { id: 'parent' } },
-    topClient: { id: 'parent' },
-    runtimeURL: new URL(`${origin}/oro/`),
-    id: 'worker',
-    workerType: 'worker',
-    url: encodeURIComponent(`${origin}/oro/shared-worker/worker.js`)
+    filename: `${origin}/oro/shared-worker/worker.js`,
+    location: { url: new URL(origin) },
+    options: {},
+    rand64: () => 1n
   })
 }
 
@@ -63,6 +63,7 @@ for (const token of ['window-token', null]) {
     assert.equal(calls[0].url, token ? `${origin}/__oro_ipc__/platform.primordials?${uri.split('?')[1]}` : uri)
     assert.equal(calls[0].request.headers.get('X-Oro-Bridge-Token'), token ?? undefined)
     assert.equal(context.__oroNativeBridgeToken, token, 'nested workers can inherit the same token')
+    assert.equal(context.__oroUSBDocument, 'parent-document')
     assert.equal(Object.keys(context).includes('__oroNativeBridgeToken'), false)
 
     const ordinary = new XMLHttpRequest()
