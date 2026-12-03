@@ -39,6 +39,7 @@ import androidx.webkit.WebViewCompat
 import androidx.webkit.WebSettingsCompat
 import androidx.webkit.WebViewFeature
 import androidx.webkit.WebMessageCompat
+import androidx.webkit.JavaScriptReplyProxy
 import androidx.webkit.ScriptHandler
 import org.json.JSONObject
 
@@ -230,8 +231,21 @@ open class WindowWebChromeClient (val window: Window) : WebChromeClient() {
   }
 }
 
-/**
- */
+/** Delivers Bluetooth events on the UI thread while the owning document is active. */
+class BluetoothFrameReply(private val proxy: JavaScriptReplyProxy, private val mainFrame: Boolean) {
+  private val handler = Handler(Looper.getMainLooper())
+  @Volatile var active = true
+    private set
+
+  fun send(message: String) {
+    handler.post { if (active) proxy.postMessage(message) }
+  }
+
+  fun close() { active = false }
+  fun accepts(sender: JavaScriptReplyProxy, senderIsMainFrame: Boolean): Boolean =
+    active && proxy === sender && mainFrame == senderIsMainFrame
+}
+
 open class Window (val fragment: WindowFragment) {
   val userMessageHandler = WindowWebViewUserMessageHandler(this)
   val activity = fragment.requireActivity() as WindowManagerActivity
@@ -278,6 +292,27 @@ open class Window (val fragment: WindowFragment) {
         console.error("Runtime startup requires WebView message-listener and document-start support")
         fragment.failStartup(R.string.runtime_webview_update_required)
         return@apply
+      }
+      val bluetoothSessions = mutableMapOf<String, WeakReference<BluetoothFrameReply>>()
+      WebViewCompat.addWebMessageListener(this, "__oroBluetoothFrame", trustedOrigins) { view, message, origin, mainFrame, reply ->
+        if (!userMessageHandler.active || !fragment.hasWebView || fragment.webview !== view ||
+            message.type != WebMessageCompat.TYPE_STRING) return@addWebMessageListener
+        val body = message.data ?: return@addWebMessageListener
+        val source = originOf(origin) ?: return@addWebMessageListener
+        if (body.length == 32 && body.all { it in '0'..'9' || it in 'a'..'f' }) {
+          bluetoothSessions.entries.removeAll { it.value.get()?.active != true }
+          val channel = BluetoothFrameReply(reply, mainFrame)
+          val result = claimBluetoothFrame(index, body, source, mainFrame, channel)
+          val token = org.json.JSONObject(result).optString("token")
+          if (token.isNotEmpty()) bluetoothSessions[token] = WeakReference(channel)
+          reply.postMessage(result)
+        } else if (body.length <= 1_048_576) {
+          if (body.length <= 33 || body[32] != ' ') return@addWebMessageListener
+          val token = body.substring(0, 32)
+          if (bluetoothSessions[token]?.get()?.accepts(reply, mainFrame) != true) return@addWebMessageListener
+          val result = requestBluetoothFrame(index, token, source, body.substring(33))
+          if (result.isNotEmpty()) reply.postMessage(result)
+        }
       }
       WebViewCompat.addWebMessageListener(this, "__oroNativeBridge", trustedOrigins) { view, message, origin, mainFrame, _ ->
         if (mainFrame && isTrustedOrigin(origin) && userMessageHandler.active &&
@@ -397,6 +432,7 @@ open class Window (val fragment: WindowFragment) {
     this.bridgeScript?.remove()
     this.bridgeScript = null
     if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
+      WebViewCompat.removeWebMessageListener(view, "__oroBluetoothFrame")
       WebViewCompat.removeWebMessageListener(view, "__oroNativeBridge")
     }
   }
@@ -574,6 +610,8 @@ open class Window (val fragment: WindowFragment) {
   external fun onEvaluateJavascriptResult (index: Int, token: String, result: String): Unit
 
   @Throws(Exception::class)
+  external fun claimBluetoothFrame (index: Int, challenge: String, origin: String, mainFrame: Boolean, reply: BluetoothFrameReply): String
+  external fun requestBluetoothFrame (index: Int, token: String, origin: String, message: String): String
   external fun setUSBDocument (index: Int, url: String)
   external fun getPendingNavigationLocation (index: Int): String
 

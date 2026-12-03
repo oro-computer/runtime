@@ -154,6 +154,7 @@ namespace oro::runtime::window {
     Atomic<long> nextDialogToken = 1;
     Map<long, Dialog::ShareCallback> shareCallbacks;
     Map<long, Dialog::ShowCallback> pickerCallbacks;
+    Map<long, Function<void(int)>> bluetoothCallbacks;
   }
 #endif
 
@@ -167,10 +168,15 @@ namespace oro::runtime::window {
 
   Dialog::~Dialog () {
   #if ORO_RUNTIME_PLATFORM_ANDROID
+    Function<void(int)> pendingBluetooth;
     ShareCallback pendingShare;
     ShowCallback pendingPicker;
     {
       Lock lock(dialogCallbacksMutex);
+      if (const auto entry = bluetoothCallbacks.find(bluetoothToken); entry != bluetoothCallbacks.end()) {
+        pendingBluetooth = std::move(entry->second);
+        bluetoothCallbacks.erase(entry);
+      }
       if (const auto entry = shareCallbacks.find(this->shareToken); entry != shareCallbacks.end()) {
         pendingShare = entry->second;
         shareCallbacks.erase(entry);
@@ -180,6 +186,7 @@ namespace oro::runtime::window {
         pickerCallbacks.erase(entry);
       }
     }
+    if (pendingBluetooth) pendingBluetooth(-1);
     if (pendingShare) pendingShare(false, "Window closed during sharing");
     if (pendingPicker) pendingPicker({});
   #endif
@@ -198,16 +205,23 @@ namespace oro::runtime::window {
   #endif
   }
 
-  int Dialog::chooseUSB (const Vector<String>& labels) {
-    if (labels.empty()) return -1;
 #if ORO_RUNTIME_PLATFORM_LINUX
-    auto dialog = gtk_dialog_new_with_buttons("Allow access to a USB device", GTK_WINDOW(window->window),
-      GTK_DIALOG_MODAL, "Cancel", GTK_RESPONSE_CANCEL, "Allow", GTK_RESPONSE_ACCEPT, nullptr);
-    auto choices = gtk_combo_box_text_new();
+  static GtkWidget* createDeviceChooser (GtkWindow* parent, const String& title, const Vector<String>& labels, GtkWidget* choices) {
+    auto dialog = gtk_dialog_new_with_buttons(title.c_str(), parent, GTK_DIALOG_MODAL,
+      "Cancel", GTK_RESPONSE_CANCEL, "Allow", GTK_RESPONSE_ACCEPT, nullptr);
     for (const auto& label : labels) gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(choices), label.c_str());
     gtk_combo_box_set_active(GTK_COMBO_BOX(choices), 0);
     gtk_container_add(GTK_CONTAINER(gtk_dialog_get_content_area(GTK_DIALOG(dialog))), choices);
     gtk_dialog_set_default_response(GTK_DIALOG(dialog), GTK_RESPONSE_CANCEL);
+    return dialog;
+  }
+#endif
+
+  int Dialog::chooseDevice (const String& title, const Vector<String>& labels) {
+    if (labels.empty()) return -1;
+#if ORO_RUNTIME_PLATFORM_LINUX
+    auto choices = gtk_combo_box_text_new();
+    auto dialog = createDeviceChooser(GTK_WINDOW(window->window), title, labels, choices);
     gtk_widget_show_all(dialog);
     const auto response = gtk_dialog_run(GTK_DIALOG(dialog));
     const int index = gtk_combo_box_get_active(GTK_COMBO_BOX(choices));
@@ -215,7 +229,7 @@ namespace oro::runtime::window {
     return response == GTK_RESPONSE_ACCEPT ? index : -1;
 #elif ORO_RUNTIME_PLATFORM_MACOS
     auto alert = [NSAlert new];
-    alert.messageText = @"Allow access to a USB device";
+    alert.messageText = @(title.c_str());
     auto choices = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(0, 0, 320, 26) pullsDown:NO];
     for (const auto& label : labels) {
       [choices.menu addItemWithTitle:[NSString stringWithUTF8String:label.c_str()] action:nil keyEquivalent:@""];
@@ -233,7 +247,7 @@ namespace oro::runtime::window {
 #elif ORO_RUNTIME_PLATFORM_WINDOWS
     auto menu = CreatePopupMenu();
     if (!menu) return -1;
-    AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, L"Allow access to a USB device");
+    AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, string::convertStringToWString(title).c_str());
     for (size_t i = 0; i < labels.size(); ++i) {
       const auto label = string::convertStringToWString(labels[i]);
       AppendMenuW(menu, MF_STRING, i + 1, label.c_str());
@@ -245,6 +259,90 @@ namespace oro::runtime::window {
     return selected - 1;
 #else
     return -1;
+#endif
+  }
+
+  void Dialog::chooseBluetooth (const String& origin, const Vector<String>& labels, Function<void(int)> callback) {
+    const String title = "Allow " + origin + " to access a Bluetooth device?";
+#if ORO_RUNTIME_PLATFORM_LINUX && !ORO_RUNTIME_PLATFORM_ANDROID
+    if (labels.empty()) return callback(-1);
+    auto choices = gtk_combo_box_text_new();
+    auto dialog = createDeviceChooser(GTK_WINDOW(window->window), title, labels, choices);
+    gtk_window_set_destroy_with_parent(GTK_WINDOW(dialog), TRUE);
+    struct Selection {
+      GtkWidget* choices;
+      Function<void(int)> callback;
+      int index = -1;
+    };
+    auto selection = new Selection{choices, std::move(callback)};
+    g_signal_connect(dialog, "response", G_CALLBACK(+[](GtkDialog* dialog, gint response, gpointer data) {
+      auto* selection = static_cast<Selection*>(data);
+      if (response == GTK_RESPONSE_ACCEPT) {
+        selection->index = gtk_combo_box_get_active(GTK_COMBO_BOX(selection->choices));
+      }
+      gtk_widget_destroy(GTK_WIDGET(dialog));
+    }), selection);
+    g_signal_connect_data(dialog, "destroy", G_CALLBACK(+[](GtkWidget*, gpointer data) {
+      auto* selection = static_cast<Selection*>(data);
+      auto callback = std::move(selection->callback);
+      if (callback) callback(selection->index);
+    }), selection, +[](gpointer data, GClosure*) {
+      delete static_cast<Selection*>(data);
+    }, G_CONNECT_DEFAULT);
+    g_signal_connect_object(window->webview, "load-changed", G_CALLBACK(+[](WebKitWebView*, WebKitLoadEvent event, gpointer dialog) {
+      if (event == WEBKIT_LOAD_STARTED) gtk_widget_destroy(GTK_WIDGET(dialog));
+    }), dialog, G_CONNECT_DEFAULT);
+    gtk_widget_show_all(dialog);
+#elif ORO_RUNTIME_PLATFORM_IOS
+    auto presenter = window->window.rootViewController;
+    if (!presenter || presenter.presentedViewController) return callback(-1);
+    auto alert = [UIAlertController alertControllerWithTitle:@(title.c_str()) message:nil
+      preferredStyle:UIAlertControllerStyleAlert];
+    for (size_t i = 0; i < labels.size(); ++i) {
+      [alert addAction:[UIAlertAction actionWithTitle:@(labels[i].c_str()) style:UIAlertActionStyleDefault
+        handler:^(UIAlertAction*) { callback(static_cast<int>(i)); }]];
+    }
+    [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel
+      handler:^(UIAlertAction*) { callback(-1); }]];
+    [presenter presentViewController:alert animated:YES completion:nil];
+#elif ORO_RUNTIME_PLATFORM_ANDROID
+    auto app = App::sharedApplication();
+    if (!app || !app->runtime.android.activity) return callback(-1);
+    const auto attachment = android::JNIEnvironmentAttachment(app->runtime.android.jvm);
+    auto* env = attachment.env;
+    if (!env) return callback(-1);
+    const auto dialog = CallObjectClassMethodFromAndroidEnvironment(env, app->runtime.android.activity,
+      "getDialog", "()Loro/runtime/window/Dialog;");
+    if (!dialog) return callback(-1);
+    {
+      Lock lock(dialogCallbacksMutex);
+      bluetoothToken = nextDialogToken++;
+      bluetoothCallbacks[bluetoothToken] = callback;
+    }
+    const auto stringClass = env->FindClass("java/lang/String");
+    const auto choices = env->NewObjectArray(labels.size(), stringClass, nullptr);
+    for (size_t i = 0; i < labels.size(); ++i) {
+      const auto label = android::StringWrap(env, labels[i]).j_str();
+      env->SetObjectArrayElement(choices, i, label);
+      env->DeleteLocalRef(label);
+    }
+    const auto prompt = android::StringWrap(env, title).j_str();
+    CallVoidClassMethodFromAndroidEnvironment(env, dialog, "chooseBluetooth", "(Ljava/lang/String;[Ljava/lang/String;J)V",
+      prompt, choices, static_cast<jlong>(bluetoothToken));
+    env->DeleteLocalRef(prompt);
+    env->DeleteLocalRef(choices);
+    env->DeleteLocalRef(stringClass);
+    env->DeleteLocalRef(dialog);
+    if (env->ExceptionCheck()) {
+      env->ExceptionClear();
+      {
+        Lock lock(dialogCallbacksMutex);
+        bluetoothCallbacks.erase(bluetoothToken);
+      }
+      callback(-1);
+    }
+#else
+    callback(chooseDevice(title, labels));
 #endif
   }
 
@@ -1282,6 +1380,19 @@ extern "C" {
       env->DeleteLocalRef(uri);
     }
     if (callback) callback(paths);
+  }
+
+  void ANDROID_EXTERNAL(window, Dialog, onBluetoothResult) (JNIEnv*, jobject, jlong token, jint selected) {
+    using namespace oro::runtime;
+    Function<void(int)> callback;
+    {
+      Lock lock(window::dialogCallbacksMutex);
+      const auto it = window::bluetoothCallbacks.find(token);
+      if (it == window::bluetoothCallbacks.end()) return;
+      callback = std::move(it->second);
+      window::bluetoothCallbacks.erase(it);
+    }
+    callback(selected);
   }
 
   void ANDROID_EXTERNAL(window, Dialog, onShareResult) (

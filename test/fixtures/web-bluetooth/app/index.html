@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Web Bluetooth device check</title>
+    <style>
+      html, body { height: 100% }
+      body { display: flex; margin: 0; background: white }
+      iframe { flex: 1 1 0; border: 0; min-width: 0; min-height: 0 }
+      #controls { flex-grow: 2 }
+      @media (max-width: 640px) { body { flex-direction: column } }
+    </style>
+  </head>
+  <body>
+    <iframe id="controls" title="Bluetooth controls" src="./controls.html"></iframe>
+    <template id="external">
+      <iframe title="External content" sandbox="allow-scripts allow-same-origin" allow="bluetooth 'none'"></iframe>
+    </template>
+    <script type="module" src="./host.js"></script>
+  </body>
+</html>

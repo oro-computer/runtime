@@ -1,0 +1,38 @@
+.TH ORO-INTERNAL-BLUETOOTH-UUID 3 "" "Oro Runtime" "Oro Runtime API Manual"
+.SH NAME
+oro:internal/bluetooth\-uuid \- JavaScript API module
+.SH SYNOPSIS
+.nf
+import * as module from 'oro:internal/bluetooth\-uuid'
+.fi
+.SH DESCRIPTION
+.PP
+oro:internal/bluetooth\-uuid is a JavaScript API module exposed by the Oro Runtime.
+.SH REFERENCE
+.TP
+\fBBluetoothUUID\fR
+Resolve Bluetooth SIG assigned numbers and names to canonical UUIDs.
+.TP
+\fBcanonicalUUID(alias)\fR
+Documented method exposed by this module.
+\fBParameters:\fR
+.br
+\fIalias\fR (number; required) @returns {string}
+.TP
+\fBgetService(value)\fR
+Documented method exposed by this module.
+\fBParameters:\fR
+.br
+\fIvalue\fR (string \\| number; required) @returns {string}
+.TP
+\fBgetCharacteristic(value)\fR
+Documented method exposed by this module.
+\fBParameters:\fR
+.br
+\fIvalue\fR (string \\| number; required) @returns {string}
+.TP
+\fBgetDescriptor(value)\fR
+Documented method exposed by this module.
+\fBParameters:\fR
+.br
+\fIvalue\fR (string \\| number; required) @returns {string}

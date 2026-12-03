@@ -3,7 +3,7 @@
 oro\-ipc\-routes \- generated catalog of resolved IPC routes
 .SH DESCRIPTION
 .PP
-This guide indexes 397 resolved IPC routes across 48 top\-level domains.
+This guide indexes 400 resolved IPC routes across 48 top\-level domains.
 .PP
 Each route entry lists the transport families used from JavaScript, the public oro:* APIs that expose it, and the source locations that define or consume it.
 .SH HOW TO READ THIS CATALOG
@@ -17,7 +17,7 @@ Exposed by points at the nearest documented API function or method plus the sour
 Binary semantics flags routes that carry raw request or response bytes rather than plain JSON\-like payloads.
 .SH ROUTES
 .PP
-This catalog is generated from JavaScript calls to ipc.request(), ipc.send(), ipc.sendSync(), ipc.write(), and thin wrappers around those primitives. It inventories 397 resolved routes across 48 top\-level domains.
+This catalog is generated from JavaScript calls to ipc.request(), ipc.send(), ipc.sendSync(), ipc.write(), and thin wrappers around those primitives. It inventories 400 resolved routes across 48 top\-level domains.
 .PP
 1 IPC call sites still use route expressions that could not be reduced to static strings. Review those locations before treating this catalog as complete for private dynamic dispatch.
 .IP \(bu 2
@@ -306,133 +306,186 @@ Modules: oro:background
 Exposed by: oro:background request() (api/background.js#L54)
 .SS bluetooth
 .TP
-\fBbluetooth.cancelRequest\fR
-Transports: request
-.br
-Modules: oro:internal/bluetooth\-web
-.br
-Exposed by: oro:internal/bluetooth\-web handleCancel() (api/internal/bluetooth\-web.js#L909)
-.TP
 \fBbluetooth.characteristic.readValue\fR
 Transports: request
 .br
-Binary semantics: binary response body
-.br
 Modules: oro:internal/bluetooth\-web
 .br
-Exposed by: oro:internal/bluetooth\-web BluetoothRemoteGATTCharacteristic.readValue() (api/internal/bluetooth\-web.js#L222)
+Exposed by: oro:internal/bluetooth\-web BluetoothRemoteGATTCharacteristic.readValue() (api/internal/bluetooth\-web.js#L612)
+.br
+Notes: Read the current characteristic value.
 .TP
 \fBbluetooth.characteristic.startNotifications\fR
 Transports: request
 .br
 Modules: oro:internal/bluetooth\-web
 .br
-Exposed by: oro:internal/bluetooth\-web BluetoothRemoteGATTCharacteristic.startNotifications() (api/internal/bluetooth\-web.js#L291)
+Exposed by: oro:internal/bluetooth\-web BluetoothRemoteGATTCharacteristic.startNotifications() (api/internal/bluetooth\-web.js#L664)
+.br
+Notes: Subscribe to characteristic updates.
 .TP
 \fBbluetooth.characteristic.stopNotifications\fR
 Transports: request
 .br
 Modules: oro:internal/bluetooth\-web
 .br
-Exposed by: oro:internal/bluetooth\-web BluetoothRemoteGATTCharacteristic.stopNotifications() (api/internal/bluetooth\-web.js#L309)
+Exposed by: oro:internal/bluetooth\-web BluetoothRemoteGATTCharacteristic.stopNotifications() (api/internal/bluetooth\-web.js#L683)
+.br
+Notes: Unsubscribe from characteristic updates.
 .TP
 \fBbluetooth.characteristic.writeValue\fR
-Transports: request
+Transports: write
+.br
+Binary semantics: binary request body
 .br
 Modules: oro:internal/bluetooth\-web
 .br
-Exposed by: oro:internal/bluetooth\-web BluetoothRemoteGATTCharacteristic.writeValue() (api/internal/bluetooth\-web.js#L250); oro:internal/bluetooth\-web BluetoothRemoteGATTCharacteristic.writeValueWithoutResponse() (api/internal/bluetooth\-web.js#L272)
+Exposed by: oro:internal/bluetooth\-web writeCharacteristic() (api/internal/bluetooth\-web.js#L481)
 .TP
-\fBbluetooth.chooseDevice\fR
+\fBbluetooth.closeFrame\fR
+Transports: request
+.br
+Modules: oro:internal/bluetooth\-document
+.br
+Exposed by: oro:internal/bluetooth\-document close() (api/internal/bluetooth\-document.js#L124)
+.TP
+\fBbluetooth.descriptor.readValue\fR
 Transports: request
 .br
 Modules: oro:internal/bluetooth\-web
 .br
-Exposed by: oro:internal/bluetooth\-web renderChooserRow() (api/internal/bluetooth\-web.js#L1071)
+Exposed by: oro:internal/bluetooth\-web BluetoothRemoteGATTDescriptor.readValue() (api/internal/bluetooth\-web.js#L528)
+.br
+Notes: Read the current descriptor value.
+.TP
+\fBbluetooth.descriptor.writeValue\fR
+Transports: write
+.br
+Binary semantics: binary request body
+.br
+Modules: oro:internal/bluetooth\-web
+.br
+Exposed by: oro:internal/bluetooth\-web BluetoothRemoteGATTDescriptor.writeValue() (api/internal/bluetooth\-web.js#L545)
+.br
+Notes: Write a descriptor and retain its acknowledged value.
 .TP
 \fBbluetooth.device.forget\fR
 Transports: request
 .br
 Modules: oro:internal/bluetooth\-web
 .br
-Exposed by: oro:internal/bluetooth\-web BluetoothDevice.forget() (api/internal/bluetooth\-web.js#L500)
+Exposed by: oro:internal/bluetooth\-web BluetoothDevice.forget() (api/internal/bluetooth\-web.js#L1005)
+.br
+Notes: Revoke this device grant.
+.TP
+\fBbluetooth.device.unwatchAdvertisements\fR
+Transports: request
+.br
+Modules: oro:internal/bluetooth\-web
+.br
+Exposed by: oro:internal/bluetooth\-web endWatch() (api/internal/bluetooth\-web.js#L932)
 .TP
 \fBbluetooth.device.watchAdvertisements\fR
 Transports: request
 .br
 Modules: oro:internal/bluetooth\-web
 .br
-Exposed by: oro:internal/bluetooth\-web BluetoothDevice.watchAdvertisements() (api/internal/bluetooth\-web.js#L487)
+Exposed by: oro:internal/bluetooth\-web BluetoothDevice.watchAdvertisements() (api/internal/bluetooth\-web.js#L987)
+.br
+Notes: Receive advertisements from this device until aborted or forgotten.
 .TP
 \fBbluetooth.gatt.connect\fR
 Transports: request
 .br
 Modules: oro:internal/bluetooth\-web
 .br
-Exposed by: oro:internal/bluetooth\-web BluetoothRemoteGATTServer.connect() (api/internal/bluetooth\-web.js#L415)
+Exposed by: oro:internal/bluetooth\-web BluetoothRemoteGATTServer.connect() (api/internal/bluetooth\-web.js#L822)
+.br
+Notes: Connect to the remote GATT server.
 .TP
 \fBbluetooth.gatt.disconnect\fR
 Transports: request
 .br
 Modules: oro:internal/bluetooth\-web
 .br
-Exposed by: oro:internal/bluetooth\-web BluetoothRemoteGATTServer.disconnect() (api/internal/bluetooth\-web.js#L426)
-.TP
-\fBbluetooth.gatt.getPrimaryService\fR
-Transports: request
+Exposed by: oro:internal/bluetooth\-web BluetoothRemoteGATTServer.disconnect() (api/internal/bluetooth\-web.js#L838)
 .br
-Modules: oro:internal/bluetooth\-web
-.br
-Exposed by: oro:internal/bluetooth\-web BluetoothRemoteGATTServer.getPrimaryService() (api/internal/bluetooth\-web.js#L433)
+Notes: Release this document’s connection.
 .TP
 \fBbluetooth.gatt.getPrimaryServices\fR
 Transports: request
 .br
 Modules: oro:internal/bluetooth\-web
 .br
-Exposed by: oro:internal/bluetooth\-web BluetoothRemoteGATTServer.getPrimaryServices() (api/internal/bluetooth\-web.js#L447)
+Exposed by: oro:internal/bluetooth\-web BluetoothRemoteGATTServer.getPrimaryServices() (api/internal/bluetooth\-web.js#L860)
+.br
+Notes: List granted primary services.
 .TP
 \fBbluetooth.getAvailability\fR
 Transports: request
 .br
 Modules: oro:internal/bluetooth\-web
 .br
-Exposed by: oro:internal/bluetooth\-web Bluetooth.getAvailability() (api/internal/bluetooth\-web.js#L606)
+Exposed by: oro:internal/bluetooth\-web Bluetooth.getAvailability() (api/internal/bluetooth\-web.js#L1211); oro:internal/bluetooth\-web startAvailability() (api/internal/bluetooth\-web.js#L1072); oro:internal/bluetooth\-web startAvailability() (api/internal/bluetooth\-web.js#L1079)
+.br
+Notes: Query the Bluetooth adapter.
 .TP
 \fBbluetooth.getDevices\fR
 Transports: request
 .br
 Modules: oro:internal/bluetooth\-web
 .br
-Exposed by: oro:internal/bluetooth\-web Bluetooth.getDevices() (api/internal/bluetooth\-web.js#L578)
+Exposed by: oro:internal/bluetooth\-web Bluetooth.getDevices() (api/internal/bluetooth\-web.js#L1199)
+.br
+Notes: List devices granted to this application.
+.TP
+\fBbluetooth.observeAvailability\fR
+Transports: request
+.br
+Modules: oro:internal/bluetooth\-web
+.br
+Exposed by: oro:internal/bluetooth\-web startAvailability() (api/internal/bluetooth\-web.js#L1068)
+.TP
+\fBbluetooth.openFrame\fR
+Transports: request
+.br
+Modules: oro:internal/bluetooth\-document
+.br
+Exposed by: oro:internal/bluetooth\-document openSameOriginFrame() (api/internal/bluetooth\-document.js#L147)
+.TP
+\fBbluetooth.queryPermission\fR
+Transports: request
+.br
+Modules: oro:internal/bluetooth\-web
+.br
+Exposed by: oro:internal/bluetooth\-web bluetoothPermissionReader() (api/internal/bluetooth\-web.js#L1123)
+.br
+Notes: Capture a permission descriptor and read its current matching grants on demand.
 .TP
 \fBbluetooth.requestDevice\fR
 Transports: request
 .br
 Modules: oro:internal/bluetooth\-web
 .br
-Exposed by: oro:internal/bluetooth\-web Bluetooth.requestDevice() (api/internal/bluetooth\-web.js#L568)
-.TP
-\fBbluetooth.restartDiscovery\fR
-Transports: request
+Exposed by: oro:internal/bluetooth\-web Bluetooth.requestDevice() (api/internal/bluetooth\-web.js#L1183)
 .br
-Modules: oro:internal/bluetooth\-web
-.br
-Exposed by: oro:internal/bluetooth\-web triggerDiscoveryRefresh() (api/internal/bluetooth\-web.js#L836)
-.TP
-\fBbluetooth.service.getCharacteristic\fR
-Transports: request
-.br
-Modules: oro:internal/bluetooth\-web
-.br
-Exposed by: oro:internal/bluetooth\-web BluetoothRemoteGATTService.getCharacteristic() (api/internal/bluetooth\-web.js#L336)
+Notes: Open the native device chooser.
 .TP
 \fBbluetooth.service.getCharacteristics\fR
 Transports: request
 .br
 Modules: oro:internal/bluetooth\-web
 .br
-Exposed by: oro:internal/bluetooth\-web BluetoothRemoteGATTService.getCharacteristics() (api/internal/bluetooth\-web.js#L368)
+Exposed by: oro:internal/bluetooth\-web BluetoothRemoteGATTService.getCharacteristics() (api/internal/bluetooth\-web.js#L753)
+.br
+Notes: List matching characteristics.
+.TP
+\fBbluetooth.unobserveAvailability\fR
+Transports: request
+.br
+Modules: oro:internal/bluetooth\-web
+.br
+Exposed by: oro:internal/bluetooth\-web unsubscribe() (api/internal/bluetooth\-web.js#L1059)
 .SS cdp
 .TP
 \fBcdp.close\fR
@@ -761,7 +814,7 @@ Transports: request
 .br
 Modules: oro:internal/init
 .br
-Exposed by: oro:internal/init (api/internal/init.js#L1149)
+Exposed by: oro:internal/init (api/internal/init.js#L1154)
 .TP
 \fBfs.copyFile\fR
 Transports: request, send, sendSync
@@ -1678,7 +1731,7 @@ Transports: request
 .br
 Modules: oro:internal/init
 .br
-Exposed by: oro:internal/init (api/internal/init.js#L1150)
+Exposed by: oro:internal/init (api/internal/init.js#L1155)
 .TP
 \fBos.cpus\fR
 Transports: sendSync
@@ -1743,14 +1796,14 @@ Transports: request
 .br
 Modules: oro:internal/permissions
 .br
-Exposed by: oro:internal/permissions query() (api/internal/permissions.js#L258); oro:internal/permissions query() (api/internal/permissions.js#L322)
+Exposed by: oro:internal/permissions query() (api/internal/permissions.js#L316); oro:internal/permissions query() (api/internal/permissions.js#L380)
 .TP
 \fBpermissions.request\fR
 Transports: request, sendSync
 .br
 Modules: oro:internal/geolocation, oro:internal/permissions
 .br
-Exposed by: oro:internal/geolocation getCurrentPosition() (api/internal/geolocation.js#L165); oro:internal/geolocation watchPosition() (api/internal/geolocation.js#L251); oro:internal/permissions request() (api/internal/permissions.js#L457)
+Exposed by: oro:internal/geolocation getCurrentPosition() (api/internal/geolocation.js#L165); oro:internal/geolocation watchPosition() (api/internal/geolocation.js#L251); oro:internal/permissions request() (api/internal/permissions.js#L515)
 .SS platform
 .TP
 \fBplatform.event\fR
@@ -1758,7 +1811,7 @@ Transports: send, sendSync
 .br
 Modules: oro:internal/init
 .br
-Exposed by: oro:internal/init (api/internal/init.js#L17); oro:internal/init (api/internal/init.js#L911); oro:internal/init (api/internal/init.js#L1279)
+Exposed by: oro:internal/init (api/internal/init.js#L17); oro:internal/init (api/internal/init.js#L911); oro:internal/init (api/internal/init.js#L1283)
 .TP
 \fBplatform.openExternal\fR
 Transports: request

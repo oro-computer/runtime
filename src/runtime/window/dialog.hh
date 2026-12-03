@@ -79,6 +79,7 @@ namespace oro::runtime::window {
     #if ORO_RUNTIME_PLATFORM_ANDROID
       long shareToken = 0;
       long pickerToken = 0;
+      long bluetoothToken = 0;
     #endif
       Window* window = nullptr;
 
@@ -95,7 +96,8 @@ namespace oro::runtime::window {
       bool showOpenFilePicker (const FileSystemPickerOptions&, const ShowCallback);
       bool showDirectoryPicker (const FileSystemPickerOptions&, const ShowCallback);
       bool showFileSystemPicker (const FileSystemPickerOptions&, const ShowCallback);
-      int chooseUSB (const Vector<String>& labels);
+      int chooseDevice (const String& title, const Vector<String>& labels);
+      void chooseBluetooth (const String& origin, const Vector<String>& labels, Function<void(int)> callback);
       bool share (const ShareOptions&, const ShareCallback);
   };
 }

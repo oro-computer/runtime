@@ -1,6 +1,7 @@
 #include "tests.hh"
 
 #include "src/runtime/core/state_manager.hh"
+#include "src/runtime/core/services/bluetooth.hh"
 #include "src/runtime/env.hh"
 #include "src/runtime/filesystem.hh"
 #include "src/runtime/crypto.hh"
@@ -55,6 +56,24 @@ namespace oro::Tests {
 
       t.assert(manager.clear(scope), "clears scoped keys");
       t.assert(!manager.getString(scope, "token").has_value(), "cleared key missing");
+
+      using core::services::Bluetooth;
+      const Vector<String> origins {
+        "https://example.test", "https://example.test:8000", "https://example.test:8001",
+        "http://example.test:8000", "https://[::1]:8000", "https://[::1]:8001"
+      };
+      t.equals(Bluetooth::grantStorageScope(origins.front()), "webbluetooth-https://example.test",
+        "retains the existing Bluetooth grant scope for an application origin");
+      for (const auto& origin : origins) {
+        t.assert(manager.putString(Bluetooth::grantStorageScope(origin), "device", origin),
+          "saves a Bluetooth grant for " + origin);
+      }
+      manager.shutdown();
+      t.assert(manager.init(), "reopens the grant store");
+      for (const auto& origin : origins) {
+        t.equals(manager.getString(Bluetooth::grantStorageScope(origin), "device").value_or(""), origin,
+          "restores only the Bluetooth grant for " + origin);
+      }
 
       manager.shutdown();
 

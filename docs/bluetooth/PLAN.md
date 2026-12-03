@@ -1,136 +1,71 @@
-# Web Bluetooth – Implementation Plan
+# Web Bluetooth qualification
 
-This plan outlines the architecture, milestones, and detailed task list to deliver a fully featured Web Bluetooth implementation across Apple, Android, Windows, and Linux.
+Use the [device-check application](../../test/fixtures/web-bluetooth/) for acceptance. It uses only HTML, JavaScript and project configuration. The public JavaScript and native paths under review are described in the [implementation status](STATUS.md).
 
-Last updated: 2025-09-25
+## Desktop fixture
 
-## Objectives
+The Linux fixture exports a controllable BlueZ adapter and device. It publishes two primary battery services 250 ms after connection and signals `ServicesResolved`. An immediate `getPrimaryService()` after `await device.gatt.connect()` must succeed. The first service exposes two battery-level characteristics and the second exposes one. Each has its own value and supports both write modes and notifications. Launch a private bus in a terminal with the Oro SDK, Python D-Bus and PyGObject available.
 
-- Provide a spec-compliant Web Bluetooth API at `navigator.bluetooth`:
-  - `requestDevice`, `BluetoothDevice`, `BluetoothRemoteGATTServer/Service/Characteristic`
-  - GATT operations: connect/disconnect, getPrimaryService(s), getCharacteristic(s), read/write, start/stopNotifications
-- Ensure strong performance and memory safety:
-  - No main-thread blocking (except platform-required)
-  - Zero-copy data paths where possible
-  - Notification backpressure and efficient event delivery
-  - RAII/ARC, deterministic callback cleanup
+```sh
+cd test/fixtures/web-bluetooth
+dbus-run-session -- sh -c '
+  export DBUS_SYSTEM_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS"
+  /usr/bin/python3 bluez-peripheral.py &
+  peer=$!
+  trap "kill $peer" EXIT
+  oroc build --run .
+'
+```
 
-## Architecture
+The chooser should offer **Oro fixture** and **Search again**. The private bus also contains **Oro cached device**, a disconnected entry with the same service UUID and no advertisement. It should be absent from the chooser.
 
-### Layers
+Choose **Oro fixture**. Read the initial value `2a`, enable notifications, then write `01 02` with response. Confirm both the notification and a subsequent read contain `01 02`. Repeat with a different value and a write without response. Stop notifications and verify another write changes the read value without adding a notification. Disconnect and reconnect. Reload the application, load the saved device, then forget it and verify enumeration is empty.
 
-- JS Surface (`api/internal/bluetooth-web.js`)
-  - Spec validation for `requestDevice` options
-  - Event dispatch (‘characteristicvaluechanged’) to the correct characteristic instance
-  - Default chooser overlay; can be replaced by apps
-- IPC (`src/runtime/ipc/routes.cc`)
-  - Full command set for `bluetooth.*` endpoints
-  - QueuedResponse support for binary payloads (readValue)
-- Core Service (`src/runtime/core/services/web_bluetooth.{hh,cc}`)
-  - Platform Backend interface with strictly typed entry points
-  - Notification observer registry + event bridge
-- Platform Backends
-  - Apple (CoreBluetooth) – Objective‑C++
-  - Android (Kotlin + JNI + GATT)
-  - Windows (WinRT)
-  - Linux (BlueZ / D‑Bus)
+For iframe qualification, initiate the chooser inside a same-origin child. Check its displayed origin, subscribe in the child, and confirm receipt of a notification. On Android the parent must receive zero forwarded `bluetooth.frameevent` events. Remove the child and verify that its capability stops working.
 
-### Permissions & Chooser
+To exercise the device-check app alongside an external site, run the following from the repository root with a built Oro SDK on `PATH`. The launcher configures the app's regular entry point with a loopback URL. The external page sends `Permissions-Policy: bluetooth=()`. The private BlueZ peripheral supplies a device for the native chooser.
 
-- Gated by `[permissions] allow_bluetooth` and platform permissions
-- `requestDevice` requires a user gesture and shows a chooser: renderer overlay by default
-- Apple: Info.plist usage strings, entitlements, background modes configured
-- Android: runtime perms (API 31+: BLUETOOTH_SCAN/CONNECT)
+```sh
+dbus-run-session -- sh -c '
+  export DBUS_SYSTEM_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS"
+  /usr/bin/python3 test/fixtures/web-bluetooth/bluez-peripheral.py &
+  peer=$!
+  trap "kill $peer" EXIT
+  node test/fixtures/web-bluetooth/delegation/host.mjs
+'
+```
 
-## API Mapping (Spec)
+In the packaged controls, choose **Oro fixture**, connect and read the battery level. The controls should display `Read 2a` while the external page reports Bluetooth unavailable or `SecurityError`. Select **Forget**, then **Load saved devices** to verify that the grant list is empty. Close the app to stop the example.
 
-- `Bluetooth.requestDevice(options)` — filters vs acceptAllDevices; optionalServices UUID list
-- `BluetoothDevice.gatt.connect()` / `disconnect()` — disconnection events dispatched
-- `getPrimaryService(s)` / `getCharacteristic(s)` — cached discovery
-- `BluetoothRemoteGATTCharacteristic.readValue()` → ArrayBuffer/DataView
-- `BluetoothRemoteGATTCharacteristic.writeValue(value)` — with/without response
-- `startNotifications()` / `stopNotifications()` — event delivery semantics
+From the repository root, run the two-origin delegation check with a built desktop SDK on `PATH`. Use the system WebView supplied to downstream applications for release qualification. The two Chromium commands use Puppeteer and accept `PUPPETEER_EXECUTABLE_PATH` for an installed browser. `chromium-stock` uses the browser's default Bluetooth settings. `chromium` enables experimental Web Bluetooth features to check the expected policy decisions.
 
-## Platform Workstreams
+```sh
+node test/fixtures/web-bluetooth/delegation/check.mjs oro
+node test/fixtures/web-bluetooth/delegation/check.mjs chromium-stock
+node test/fixtures/web-bluetooth/delegation/check.mjs chromium
+```
 
-### Shared infrastructure – IN PROGRESS
+The check calls `getDevices()` in the parent and inside real loopback frames. It covers the default policy, exact origins and ports, enforced and report-only response headers, redirects and nested frames. One URL serves an allowed document first and a denied document on the next load. Each frame must load and report its own result. The Oro mode also reads a packaged resource to verify that its configured `Permissions-Policy` header preserves both origins and ports. It compares the application's iframe allowlist against the origin of the document that reported. A missing API in the parent or an explicitly delegated frame makes the command exit with a failure. The check runs without a Bluetooth peripheral.
 
-- [x] Centralised requestDevice parsing (`parseRequestDeviceOptions`) with UUID normalisation and manufacturer data masks
-- [x] Per-window notification observer tracking + JS chooser dedupe
-- [x] `options.servicesMatch` toggles ALL vs ANY service matching (default ALL)
-- [x] Config override via `web_bluetooth_services_match`
-- [ ] Document filter semantics / add cross-platform integration tests (beyond JS option validation); expose timeout defaults + emit interval configs on remaining platforms; add chooser automation hooks
+Repeat the same-origin check with a packaged iframe present in the initial HTML, an empty iframe and a `srcdoc` iframe. Start the app in a fresh process. Enumerate grants without importing a runtime module in the child. Change the frame’s policy to `bluetooth 'none'`, confirm `getAvailability()` returns false and `getDevices()` rejects with `SecurityError`, then restore the policy and repeat enumeration.
 
-### Apple (CoreBluetooth) – COMPLETE
+Select **Check duplicate UUIDs** with the battery service and battery level fields set. The check enumerates both services and all three characteristics, writes and reads distinct values, checks notification delivery after unsubscribing one sibling, and restores the original values.
 
-- [x] Availability (CBCentralManager PoweredOn)
-- [x] requestDevice with filters + chooser events
-- [x] Connect/Disconnect (delegates)
-- [x] Discover services/characteristics
-- [x] readValue/writeValue (buffered)
-- [x] start/stopNotifications
-- [x] Notification event bridge to JS characteristic instance
-- [x] Memory safety: ARC + RAII; main-queue dispatch; loop-thread marshaling
+Select **Choose and check extended GATT and advertisements** with the parent service and characteristic fields set for the fixture. The peripheral must advertise, include secondary service `7cad2a70-b5a9-42d3-aaab-d69f45091103` and expose two readable, writable descriptors with UUID `7cad2a70-b5a9-42d3-aaab-d69f45091104` on that service’s characteristic. The check waits for a device advertisement, aborts the watch, discovers the include, writes and reads each descriptor independently, restores both original values and checks that disconnect invalidates the descriptor.
 
-### Android – IN PROGRESS
+The private peripheral exposes `computer.oro.BluetoothFixture` on the ObjectManager at `/`. After connecting, discover the battery services and their characteristics, then listen for service events on the device. Call `SetAttribute("service", true)`, `SetAttribute("characteristic", true)` and `SetAttribute("service", false)` on the fixture bus, waiting for the corresponding event after each call. Check that the removed service rejects discovery. The fixture’s `SetPowered(false)` and `SetPowered(true)` methods exercise availability changes without touching the host adapter. After registering a listener on Linux, call these methods back to back. Verify that the listener receives both `false` and `true` in order and that a final availability query returns `true`.
 
-- [x] Availability (BluetoothAdapter.isEnabled)
-- [x] BLE scanning (Kotlin) + JNI devicefound → chooser
-- [x] Permissions (API 31+: BLUETOOTH_SCAN/CONNECT) request path
-- [x] requestDevice filters → ScanFilters synthesis (UUID union) + shared matcher (services/name/prefix/manufacturerData)
-- [x] Device registry keyed by MAC/Address; chooser returns cached metadata
-- [x] GATT connect/disconnect + disconnection events (existing)
-- [x] Discover services/characteristics (cache)
-- [ ] MTU negotiation
-- [ ] readValue/writeValue (with/without response) zero‑copy path
-- [x] start/stopNotifications wiring + notification bridge
-- [ ] Memory safety: audit JNI local ref lifetimes + loop-thread marshaling
-- [ ] Document permission prompt behaviour and add automated coverage (emulator)
+## Release acceptance
 
-### Windows (WinRT/Classic) – IN PROGRESS
+1. Run the registered Bluetooth checks in the desktop test harness with a rebuilt SDK. They cover document and grant rejection, filter normalization, characteristic properties and identity, notification delivery, binary writes, stale attributes, advertisement watch cancellation, included services and descriptor transfers.
+2. Run the device-check application on Linux, macOS, Windows, Android and iOS with a known test peripheral. Set the service and characteristic fields to its UUIDs. Record the OS, SDK, peripheral, characteristic properties, payloads and results. Exercise chooser cancellation, permission denial, reconnect after peripheral power loss and revocation after restart.
+3. Open two windows from the same application. Subscribe from both, close one window, then disable notifications in the remaining window. Check that the remaining subscription survives the first close and that the last unsubscribe stops delivery. Forget the device, open the chooser again and navigate the requesting window while it is open. On Linux, verify that the GTK chooser disappears and the new document enumerates zero devices.
+4. For this release, verify the Nearby Devices permission flow on an Android 12 or newer device (API 31+) using a generated application. On Windows exercise paired and previously unpaired devices separately and record whether Windows exposes a GATT device interface. On Apple platforms exercise both notification and indication characteristics.
 
-- [x] Availability probe (classic radio detection)
-- [x] requestDevice chooser events (classic cached devices)
-- [ ] Switch to WinRT BLE enumeration + live discovery; adopt shared matcher for services/manufacturer data
-- [ ] BluetoothLEDevice + GATT connect/discovery from WinRT APIs
-- [ ] readValue/writeValue; start/stopNotifications (WinRT)
-- [ ] Disconnection events; caching; perf tuning
-- [ ] Document permission requirements / WinRT packaging steps
+On each platform, run **Check duplicate UUIDs** against a peripheral with the same two-service, three-characteristic layout. Windows connection support for devices without an accessible GATT interface remains implementation work. Record physical-device outcomes separately from the synthetic Linux peripheral and compile checks.
 
-### Linux (BlueZ / D‑Bus) – IN PROGRESS
+For the peripheral power-loss check, subscribe and retain a reference to the characteristic before cutting power. Check that the app receives a disconnect event, the server reports `connected === false` and the old characteristic rejects reads. After the peripheral resumes advertising, connect using the saved device, rediscover the characteristic and resubscribe. Verify a read and a new notification, then confirm the old reference still rejects reads.
 
-- [x] Availability probe (Adapter PoweredOn)
-- [x] requestDevice chooser events + shared matcher (services/name/namePrefix/manufacturerData)
-- [x] LE scan via org.bluez; device lifecycle dedupe and timeout handling
-- [x] GATT service/characteristic ops; StartNotify/StopNotify; queued read/write responses
-- [ ] Event delivery backpressure (batch notifications, rssi/name change streaming); allow config of discovery timeout defaults
+## Optional Android 11 compatibility check
 
-## Performance & Safety
-
-- Zero-copy read/write where possible (QueuedResponse for reads)
-- Notification coalescing/backpressure on loop thread
-- Timeouts and cancellation paths for each async operation
-- ARC + RAII; no dangling delegates or JNI refs; deterministic cleanup
-
-## Testing Strategy
-
-- Unit/Integration: service discovery, characteristic IO, notifications
-- Cross-platform manual:
-  - `navigator.bluetooth.getAvailability()`
-  - `requestDevice` with filtered UUIDs
-  - GATT ops: connect → discover → read/write → notify
-- End-to-end in CI: desktop + iOS simulator + Android emulator
-
-## Rollout & Flags
-
-- Gated by `[permissions] allow_bluetooth`
-- Platform maturity toggles per backend, surfaced through `getAvailability()`
-
-## Tracking & Ownership
-
-- Owners: Runtime team
-- Source: `src/runtime/core/services/web_bluetooth*`, `api/internal/bluetooth-web.js`
-- Build:
-  - Apple: `.mm` included by runtime library build
-  - Android: Kotlin under `src/` via Gradle sourceSets; JNI C++ via core globs
-  - Windows/Linux: standard core service compilation
+On Android 11, record the WebView provider and version with `adb -s SERIAL shell dumpsys webviewupdate`, using the Android 11 device’s ADB serial. Start with a fresh install of the device-check app, Bluetooth and Location enabled, and a known test peripheral advertising. Tap **Choose device** and deny Location. The app should report `NotAllowedError` and **Load saved devices** should show zero devices. Tap **Choose device** again, allow Location while using the app, and cancel the chooser. Confirm the grant list is still empty. Then select the peripheral, perform a read and a write, and run **Choose and check extended GATT and advertisements** against the matching fixture. Record the permission results and physical radio transfers separately.

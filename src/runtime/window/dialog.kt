@@ -281,6 +281,22 @@ open class Dialog (val activity: WindowManagerActivity) {
   }
 
   @Throws(Exception::class)
+  fun chooseBluetooth (title: String, labels: Array<String>, token: Long) {
+    activity.runOnUiThread {
+      if (activity.isFinishing || activity.isDestroyed) {
+        onBluetoothResult(token, -1)
+        return@runOnUiThread
+      }
+      android.app.AlertDialog.Builder(activity)
+        .setTitle(title)
+        .setItems(labels) { _, index -> onBluetoothResult(token, index) }
+        .setNegativeButton("Cancel") { _, _ -> onBluetoothResult(token, -1) }
+        .setOnCancelListener { onBluetoothResult(token, -1) }
+        .show()
+    }
+  }
+
+  external fun onBluetoothResult (token: Long, selected: Int)
   external fun onResults (pointer: Long, results: Array<Uri>): Unit
   external fun onShareResult (pointer: Long, success: Boolean, error: String?): Unit
 }

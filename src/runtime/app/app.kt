@@ -487,6 +487,20 @@ open class AppActivity : WindowManagerActivity() {
     }
   }
 
+  fun getBluetoothClass (): Class<*> = oro.runtime.bluetooth.BLE::class.java
+
+  fun requestBluetoothPermissions (permissions: Array<String>, request: String) {
+    runOnUiThread {
+      try {
+        requestPermissions(permissions) { allowed ->
+          oro.runtime.bluetooth.BLEManager.onPermissions(request, allowed)
+        }
+      } catch (_: RuntimeException) {
+        oro.runtime.bluetooth.BLEManager.onPermissions(request, false)
+      }
+    }
+  }
+
   fun requestPermissions (permissions: Array<String>) {
     return this.requestPermissions(permissions, fun (_: Boolean) {})
   }
@@ -612,7 +626,6 @@ open class AppActivity : WindowManagerActivity() {
     File(externalMediaDirectory).mkdirs()
     File(tmpDirectory).mkdirs()
     val rootDirectory = this.getRootDirectory()
-    val assetManager = this.applicationContext.resources.assets
     val app = App.getInstance()
 
     this.notificationChannel = NotificationChannel(
@@ -625,8 +638,6 @@ open class AppActivity : WindowManagerActivity() {
 
     app.apply {
       setMimeTypeMap(MimeTypeMap.getSingleton())
-      setAssetManager(assetManager)
-
       // directories
       setRootDirectory(rootDirectory)
       setExternalCacheDirectory(scopedExternalCacheDirectory)
@@ -853,6 +864,8 @@ open class AppLifecycleObserver : DefaultLifecycleObserver {
 
 open class App : Application() {
   private val platform by lazy { AppPlatform(this) }
+  // The NDK borrows this AssetManager while native threads read packaged files.
+  private val packagedAssets: AssetManager by lazy { assets }
 
   fun getAppPlatform (): AppPlatform = platform
 
@@ -875,7 +888,7 @@ open class App : Application() {
   }
 
   private fun readBoundedAsset (path: String, limit: Int): ByteArray {
-    return assets.open(path).use { stream ->
+    return packagedAssets.open(path).use { stream ->
       val output = java.io.ByteArrayOutputStream()
       val buffer = ByteArray(65536)
       while (true) {
@@ -929,7 +942,7 @@ open class App : Application() {
           path.split('/').none { it == "." || it == ".." || it.isEmpty() } && named.add(path))
         val hash = java.security.MessageDigest.getInstance("SHA-256")
         var size = 0L
-        assets.open(path).use { stream ->
+        packagedAssets.open(path).use { stream ->
           while (true) {
             val count = stream.read(buffer)
             if (count < 0) break
@@ -1214,6 +1227,7 @@ open class App : Application() {
 
   override fun onCreate () {
     super.onCreate()
+    setAssetManager(packagedAssets)
     RuntimeStartupTimings.measure("native-workflows") { NativeWorkflows.initialize(this) }
     RuntimeStartupTimings.measure("native-extensions") { NativeExtensions.initialize(this) }
     NativePush.start(this)

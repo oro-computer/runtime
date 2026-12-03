@@ -519,7 +519,7 @@ namespace oro::runtime::webview {
     auto userConfig = this->bridge.userConfig;
     const auto allowed = split(trim(userConfig["webview_navigator_policies_allowed"]), ' ');
 
-    if (requestedURL == "about:blank") {
+    if (requestedURL == "about:blank" || requestedURL == "about:srcdoc") {
       return true;
     }
 

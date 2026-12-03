@@ -1,0 +1,95 @@
+.TH ORO-INTERNAL-BLUETOOTH-EVENTS 3 "" "Oro Runtime" "Oro Runtime API Manual"
+.SH NAME
+oro:internal/bluetooth\-events \- JavaScript API module
+.SH SYNOPSIS
+.nf
+import * as module from 'oro:internal/bluetooth\-events'
+.fi
+.SH DESCRIPTION
+.PP
+oro:internal/bluetooth\-events is a JavaScript API module exposed by the Oro Runtime.
+.SH REFERENCE
+.TP
+\fBsetEventParent(child, parent)\fR
+Attach a Bluetooth object to its event parent, or detach it when revoked.
+\fBParameters:\fR
+.br
+\fIchild\fR (EventTarget; required)
+.br
+\fIparent\fR (EventTarget \\| null; required)
+.TP
+\fBonObservation(target, type, start)\fR
+Start observing with the first listener and stop with the last.
+\fBParameters:\fR
+.br
+\fItarget\fR (EventTarget; required)
+.br
+\fItype\fR (string; required)
+.br
+\fIstart\fR () => (() => void; required)
+.TP
+\fBCharacteristicEventTarget (extends EventTarget)\fR
+Event target for a characteristic and its ancestors.
+.TP
+\fBaddEventListener(type)\fR
+Documented method exposed by this module.
+\fBParameters:\fR
+.br
+\fItype\fR (string; required) @param {EventListenerOrEventListenerObject|null} callback @param {boolean|AddEventListenerOptions} [options]
+.TP
+\fBremoveEventListener(type)\fR
+Documented method exposed by this module.
+\fBParameters:\fR
+.br
+\fItype\fR (string; required) @param {EventListenerOrEventListenerObject|null} callback @param {boolean|EventListenerOptions} [options]
+.TP
+\fBdispatchEvent(event)\fR
+Documented method exposed by this module.
+\fBParameters:\fR
+.br
+\fIevent\fR (Event; required) @returns {boolean}
+.TP
+\fBoncharacteristicvaluechanged()\fR
+Documented method exposed by this module.
+.TP
+\fBgetHandler(target, type)\fR
+Read the current event handler attribute. @param {EventTarget} target @param {string} type
+\fBParameters:\fR
+.br
+\fItarget\fR (EventTarget; required) @param {string} type
+.TP
+\fBsetHandler(target, type, value)\fR
+Replace an event handler while preserving its position in the listener list. @param {EventTarget} target @param {string} type @param {Function|null} value
+\fBParameters:\fR
+.br
+\fItarget\fR (EventTarget; required) @param {string} type @param {Function|null} value
+.TP
+\fBServiceEventTarget (extends CharacteristicEventTarget)\fR
+Service lifecycle and characteristic event handlers.
+.TP
+\fBonserviceadded()\fR
+Documented method exposed by this module.
+.TP
+\fBonservicechanged()\fR
+Documented method exposed by this module.
+.TP
+\fBonserviceremoved()\fR
+Documented method exposed by this module.
+.TP
+\fBDeviceEventTarget (extends ServiceEventTarget)\fR
+Device, service and characteristic event handlers.
+.TP
+\fBongattserverdisconnected()\fR
+Documented method exposed by this module.
+.TP
+\fBonadvertisementreceived()\fR
+Documented method exposed by this module.
+.TP
+\fBValueEvent (extends Event)\fR
+A change in the Bluetooth availability reported to this document.
+.TP
+\fBconstructor(type)\fR
+Documented method exposed by this module.
+\fBParameters:\fR
+.br
+\fItype\fR (string; required) @param {EventInit & {value?: any}} [init]

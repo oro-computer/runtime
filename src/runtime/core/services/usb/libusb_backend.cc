@@ -1230,7 +1230,7 @@ namespace oro::runtime::core::services::usb {
             std::snprintf(ids, sizeof(ids), "%04x:%04x", device.vendorId, device.productId);
             labels.push_back(device.productName + " (" + ids + ")");
           }
-          const int choice = eligible() ? window->dialog.chooseUSB(labels) : -1;
+          const int choice = eligible() ? window->dialog.chooseDevice("Allow access to a USB device", labels) : -1;
           if (choice < 0 || static_cast<size_t>(choice) >= candidates.size() || !eligible()) {
             cb(seq, makeErrorObject("NotFoundError", "No USB device selected"), {});
             return;

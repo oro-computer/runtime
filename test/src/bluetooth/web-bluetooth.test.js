@@ -1,258 +1,231 @@
 import { test } from 'oro:test'
-import ipc from 'oro:ipc'
+import { Bluetooth, BluetoothUUID } from 'oro:internal/bluetooth-web'
+import { bluetoothContainerAllowsOrigin } from 'oro:internal/bluetooth-document'
+import { withPeripheral } from './transport.js'
 
-test('navigator.bluetooth injected', async (t) => {
-  t.ok(typeof navigator !== 'undefined', 'navigator exists')
-  t.ok('bluetooth' in navigator, 'navigator.bluetooth exists')
-  t.equal(
-    typeof navigator.bluetooth.requestDevice,
-    'function',
-    'requestDevice exists'
-  )
-  t.equal(
-    typeof navigator.bluetooth.getAvailability,
-    'function',
-    'getAvailability exists'
-  )
+test('Bluetooth container policy compares the declared and committed origins', t => {
+  const element = document.createElement('iframe')
+  const child = 'https://peripheral.example'
+  const redirect = 'https://redirect.example'
+  element.src = child + '/initial'
+  const allows = origin => bluetoothContainerAllowsOrigin(element, origin)
+  t.ok(allows(globalThis.origin), 'the default policy includes the embedding origin')
+  t.notOk(allows(child), 'a foreign origin needs a Bluetooth directive')
+  element.allow = 'bluetooth'
+  t.ok(allows(child), 'a bare directive delegates to the declared source')
+  t.notOk(allows(redirect), 'the declared source does not follow a cross-origin redirect')
+  element.allow = "bluetooth 'SrC' 'SELF'"
+  t.ok(allows(child) && allows(globalThis.origin), 'keywords match ASCII case-insensitively')
+  element.allow = 'bluetooth https://REDIRECT.example:443/'
+  t.ok(allows(redirect), 'an explicit origin uses canonical host and port')
+  t.notOk(allows(redirect + ':8443'), 'the non-default port has a distinct origin')
+  element.allow = "bluetooth 'none'; bluetooth *"
+  t.notOk(allows(child), 'the first declaration for Bluetooth takes precedence')
+  element.allow = 'bluetooth https://user@peripheral.example blob:https://redirect.example/id'
+  t.notOk(allows(child) || allows(redirect), 'credentials and blob URL entries do not delegate')
+  element.allow = 'bluetooth\u00a0*'
+  t.notOk(allows(child), 'non-ASCII whitespace does not delimit an allowlist')
+  element.allow = 'bluetooth *'
+  t.ok(allows(child), 'a wildcard includes a foreign tuple origin')
+  t.notOk(allows('null'), 'an opaque document cannot receive a Bluetooth session')
+  element.setAttribute('sandbox', 'allow-scripts')
+  t.notOk(allows(child), 'the sandboxed origin restriction applies to wildcard delegation')
+  element.removeAttribute('sandbox')
+  element.srcdoc = '<title>Inherited</title>'
+  element.allow = "bluetooth 'src'"
+  t.ok(allows(globalThis.origin) && !allows(child), 'srcdoc inherits the embedding origin even with a src attribute')
 })
 
-test('getAvailability returns a boolean', async (t) => {
-  const available = await navigator.bluetooth.getAvailability()
-  t.equal(typeof available, 'boolean', 'getAvailability resolves to boolean')
-})
-
-test('requestDevice option validation', async (t) => {
-  await t.rejects(
-    () => navigator.bluetooth.requestDevice(null),
-    /options must be an object/i
-  )
-  await t.rejects(
-    () => navigator.bluetooth.requestDevice({}),
-    /either filters must be non-empty|acceptAllDevices/i
-  )
-  await t.rejects(
-    () =>
-      navigator.bluetooth.requestDevice({
-        acceptAllDevices: true,
-        filters: [{ services: ['0000180D-0000-1000-8000-00805f9b34fb'] }]
-      }),
-    /filters may not be used/i
-  )
-  await t.rejects(
-    () => navigator.bluetooth.requestDevice({ filters: [123] }),
-    /BluetoothDeviceFilter must be an object/i
-  )
-  await t.rejects(
-    () => navigator.bluetooth.requestDevice({ filters: [{}] }),
-    /must include at least one of services|name|namePrefix|manufacturerData/i
-  )
-  await t.rejects(
-    () =>
-      navigator.bluetooth.requestDevice({
-        acceptAllDevices: true,
-        servicesMatch: 'sometimes'
-      }),
-    /servicesMatch must be 'all' or 'any'/i
-  )
-})
-
-test('requestDevice emits chooser and can be cancelled', async (t) => {
-  const events = []
-  const onChoose = () => events.push('choose')
-  globalThis.addEventListener('bluetooth.chooserequest', onChoose, {
-    once: true
-  })
-  const p = navigator.bluetooth.requestDevice({ acceptAllDevices: true })
-  // Wait briefly for chooser then cancel via IPC
-  await new Promise((resolve) => setTimeout(resolve, 50))
+test('Bluetooth revokes a session when a new base URL changes the delegated origin', async t => {
+  if (!(navigator.bluetooth instanceof Bluetooth)) return t.pass('engine supplies Web Bluetooth')
+  const { request } = await import('oro:ipc')
+  const parent = document.createElement('iframe')
+  const loaded = new Promise(resolve => parent.addEventListener('load', resolve, { once: true }))
+  parent.srcdoc = '<!doctype html><title>Bluetooth frame owner</title>'
+  document.body.append(parent)
   try {
-    await ipc.request('bluetooth.cancelRequest')
-  } catch {}
-  await t.rejects(() => p, /AbortError|Cancelled/i)
-  t.ok(events.includes('choose'), 'chooser event observed')
-})
-
-test('servicesMatch=any is accepted and still cancelable', async (t) => {
-  const events = []
-  const onChoose = () => events.push('choose')
-  globalThis.addEventListener('bluetooth.chooserequest', onChoose, {
-    once: true
-  })
-  const p = navigator.bluetooth.requestDevice({
-    acceptAllDevices: true,
-    servicesMatch: 'any'
-  })
-  await new Promise((resolve) => setTimeout(resolve, 50))
-  try {
-    await ipc.request('bluetooth.cancelRequest')
-  } catch {}
-  await t.rejects(() => p, /AbortError|Cancelled/i)
-  t.ok(
-    events.includes('choose'),
-    'chooser event observed for servicesMatch=any'
-  )
-})
-
-test('manufacturerData byte sources serialize to arrays', async (t) => {
-  const original = ipc.request
-  let captured = null
-  ipc.request = async (route, payload, body) => {
-    if (route === 'bluetooth.requestDevice') {
-      captured = payload
-      return { err: { type: 'AbortError', message: 'Cancelled' } }
+    await loaded
+    const owner = parent.contentDocument
+    const base = owner.createElement('base')
+    base.href = window.location.href
+    owner.head.append(base)
+    const child = owner.createElement('iframe')
+    child.allow = 'bluetooth'
+    child.src = new URL('./frame.html', import.meta.url).pathname
+    owner.body.append(child)
+    for (let i = 0; i < 240 && !child.contentWindow.bluetoothDocumentForTest; ++i) {
+      await new Promise(resolve => setTimeout(resolve, 25))
     }
-    return original(route, payload, body)
-  }
-
-  const prefix = new Uint8Array([1, 2, 3])
-  const mask = new Uint8Array([255, 0, 1])
-
-  try {
-    await t.rejects(
-      () =>
-        navigator.bluetooth.requestDevice({
-          filters: [
-            {
-              manufacturerData: [
-                {
-                  companyIdentifier: 0x1234,
-                  dataPrefix: prefix,
-                  dataMask: mask
-                }
-              ]
-            }
-          ]
-        }),
-      /AbortError|Cancelled|NotFound|No device/i
-    )
-    t.ok(captured, 'IPC payload captured')
-    const entry = captured?.options?.filters?.[0]?.manufacturerData?.[0]
-    t.same(entry?.dataPrefix, [1, 2, 3], 'dataPrefix converts to number array')
-    t.same(entry?.dataMask, [255, 0, 1], 'dataMask converts to number array')
-    t.equal(entry?.companyIdentifier, 0x1234, 'companyIdentifier preserved')
+    const committed = child.contentDocument
+    const token = await child.contentWindow.bluetoothDocumentForTest()
+    t.ok(token, 'the declared same-origin source opens a session')
+    base.href = 'https://delegation.example.invalid/'
+    let revoked = false
+    for (let i = 0; i < 80 && !revoked; ++i) {
+      await new Promise(resolve => setTimeout(resolve, 25))
+      revoked = (await request('bluetooth.getDevices', { document: token })).err?.name === 'SecurityError'
+    }
+    t.equal(child.contentDocument, committed, 'the original child document is still loaded')
+    t.ok(revoked, 'changing the declared origin closes the native session')
   } finally {
-    ipc.request = original
+    parent.remove()
   }
 })
 
-test('writeValue variants and device helpers exist', async (t) => {
-  const mod = await import('oro:internal/bluetooth-web')
-  const { BluetoothDevice, BluetoothRemoteGATTService } = mod
-  const ipcMod = await import('oro:ipc')
-  const ipcInstance = ipcMod.default || ipcMod
-
-  const calls = []
-  const original = ipcInstance.request
-  ipcInstance.request = async (route, args, payload) => {
-    calls.push({ route, args, payload })
-    if (route === 'bluetooth.service.getCharacteristic') {
-      return { data: {} }
+test('Bluetooth validates requests before discovery', async t => {
+  const bluetooth = new Bluetooth()
+  await withPeripheral(async ({ activation, calls }) => {
+    for (const options of [null, {}, { acceptAllDevices: true, filters: [] }, { filters: [{}] }, { filters: [{ services: ['unknown'] }] }]) {
+      await t.rejects(bluetooth.requestDevice(options), e => e instanceof TypeError, 'invalid options reject')
     }
-    return { data: {} }
-  }
+    activation.isActive = false
+    await t.rejects(bluetooth.requestDevice({ acceptAllDevices: true }), e => e.name === 'SecurityError', 'requires user activation')
+    t.equal(calls.length, 0, 'invalid requests never reach discovery')
+  })
+})
 
-  try {
-    const raw = String.fromCharCode(0xaa, 0xbb)
-    const encoded = btoa(raw)
-    const dev = new BluetoothDevice({
-      id: 'dev-write',
-      name: 'Writer',
-      services: ['0000180d-0000-1000-8000-00805f9b34fb'],
-      manufacturerData: [
-        { companyId: 0x1234, data: encoded, encoding: 'base64' }
-      ]
+test('Bluetooth works in same-origin inherited documents', async t => {
+  if (!(navigator.bluetooth instanceof Bluetooth)) return t.pass('engine supplies Web Bluetooth')
+  const grants = (await navigator.bluetooth.getDevices()).map(device => device.id)
+  for (const url of ['about:blank', 'about:srcdoc']) {
+    const element = document.createElement('iframe')
+    element.allow = "bluetooth 'self'"
+    if (url === 'about:srcdoc') element.srcdoc = '<!doctype html><title>Inherited Bluetooth frame</title>'
+    document.body.append(element)
+    try {
+      const child = element.contentWindow
+      for (let i = 0; i < 200 && (child.document.URL !== url || !child.navigator.bluetooth); i++) {
+        await new Promise(resolve => setTimeout(resolve, 25))
+      }
+      t.equal(child.document.URL, url, 'the inherited document committed')
+      t.ok(child.navigator.bluetooth, 'the child has its own Bluetooth interface')
+      t.ok(child.navigator.bluetooth !== navigator.bluetooth, 'the parent and child use separate Bluetooth objects')
+      t.same(Array.from(await child.navigator.bluetooth.getDevices(), device => device.id), grants, 'reads its origin grants')
+      element.allow = "bluetooth 'none'"
+      t.equal(await child.navigator.bluetooth.getAvailability(), false, 'policy change disables access')
+      await t.rejects(child.navigator.bluetooth.getDevices(), error => error.name === 'SecurityError', 'revoked frame cannot enumerate')
+    } finally {
+      element.remove()
+    }
+  }
+})
+
+test('Bluetooth filters, stable grants and revocation', async t => {
+  const bluetooth = new Bluetooth()
+  await withPeripheral(async ({ calls, service }) => {
+    t.same(await bluetooth.getDevices(), [], 'starts without a grant')
+    const device = await bluetooth.requestDevice({
+      filters: [{ services: ['battery_service'], manufacturerData: [{ companyIdentifier: 1, dataPrefix: Uint8Array.of(1), mask: Uint8Array.of(240) }] }],
+      exclusionFilters: [{ namePrefix: 'Other' }],
+      optionalServices: [0x180d]
     })
-    await t.rejects(() => dev.watchAdvertisements(), /not supported/i)
-    await t.rejects(() => dev.forget(), /not supported/i)
-    t.equal(Array.isArray(dev.uuids), true, 'uuids populated as array')
-    t.equal(
-      dev.uuids.includes('0000180d-0000-1000-8000-00805f9b34fb'),
-      true,
-      'uuids contain normalized service'
-    )
-    const md = dev.manufacturerData.get(0x1234)
-    t.ok(md instanceof DataView, 'manufacturerData entry is DataView')
-    t.equal(md.byteLength, 2, 'manufacturerData decoded length matches')
-    const bytes = new Uint8Array(md.buffer)
-    t.equal(bytes[0], 0xaa, 'manufacturer data first byte decoded')
-    t.equal(bytes[1], 0xbb, 'manufacturer data second byte decoded')
-
-    const svc = new BluetoothRemoteGATTService(
-      dev.gatt,
-      '0000180a-0000-1000-8000-00805f9b34fb',
-      true
-    )
-    const ch = await svc.getCharacteristic(
-      '00002a29-0000-1000-8000-00805f9b34fb'
-    )
-
-    await ch.writeValueWithResponse(new Uint8Array([1]))
-    await ch.writeValueWithoutResponse(new Uint8Array([2]))
-
-    const writeCalls = calls.filter(
-      (c) => c.route === 'bluetooth.characteristic.writeValue'
-    )
-    t.equal(writeCalls.length, 2, 'both write routes invoked')
-    const withoutResponse = writeCalls.find((c) => c.args?.writeWithoutResponse)
-    t.ok(withoutResponse, 'writeValueWithoutResponse forwards flag')
-  } finally {
-    ipcInstance.request = original
-  }
+    const params = calls.find(call => call.command === 'requestDevice').params
+    const options = JSON.parse(params.options)
+    t.equal(params.document, globalThis.__oroUSBDocument, 'includes the document identity')
+    t.same(options.filters[0].services, [service], 'canonical service UUID')
+    t.same(options.filters[0].manufacturerData[0].dataMask, [240], 'mask preserved')
+    t.same(options.exclusionFilters, [{ namePrefix: 'Other' }], 'exclusions preserved')
+    t.equal((await bluetooth.getDevices())[0], device, 'enumeration reuses the granted device')
+    await device.forget()
+    t.same(await bluetooth.getDevices(), [], 'revocation removes the device')
+    t.equal(BluetoothUUID.getDescriptor('gatt.client_characteristic_configuration'), BluetoothUUID.canonicalUUID(0x2902), 'assigned descriptor name')
+  })
 })
 
-test('devicefound detail exposes manufacturerDataMap', async (t) => {
-  const mod = await import('oro:internal/bluetooth-web')
-  const { BluetoothManufacturerDataMap } = mod
-  const raw = String.fromCharCode(0xaa)
-  const encoded = btoa(raw)
-  const detail = {
-    id: 'evt-1',
-    name: 'Beacon',
-    services: ['0000180f-0000-1000-8000-00805f9b34fb'],
-    manufacturerData: [{ companyId: 0x4321, data: encoded }],
-    rssi: -42
-  }
-  globalThis.dispatchEvent(new CustomEvent('bluetooth.devicefound', { detail }))
-  t.ok(
-    detail.manufacturerDataMap instanceof BluetoothManufacturerDataMap,
-    'detail includes manufacturerDataMap'
-  )
-  const dv = detail.manufacturerDataMap.get(0x4321)
-  t.ok(dv instanceof DataView, 'manufacturer entry is DataView')
-  t.equal(dv.byteLength, 1, 'decoded manufacturer payload length')
-  const bytes = new Uint8Array(dv.buffer)
-  t.equal(bytes[0], 0xaa, 'manufacturer payload decoded correctly')
+test('native Bluetooth routes require a committed document and a saved grant', async t => {
+  const { request } = await import('oro:ipc')
+  const invalid = await request('bluetooth.getDevices', { document: '' })
+  t.ok(invalid.err, 'enumeration rejects without document ownership')
+  const ungranted = await request('bluetooth.gatt.connect', {
+    document: globalThis.__oroUSBDocument,
+    deviceId: 'ungranted-device'
+  })
+  t.ok(ungranted.err, 'connection requires a hardware grant')
 })
 
-test('watchAdvertisements and forget proxy to backend routes', async (t) => {
-  const mod = await import('oro:internal/bluetooth-web')
-  const { BluetoothDevice } = mod
-  const ipcMod = await import('oro:ipc')
-  const ipcInstance = ipcMod.default || ipcMod
-
-  const calls = []
-  const original = ipcInstance.request
-  ipcInstance.request = async (route, params) => {
-    calls.push({ route, params })
-    return { data: {} }
-  }
-
+test('Bluetooth scopes same-origin iframe sessions to the calling document', async t => {
+  if (!(navigator.bluetooth instanceof Bluetooth)) return t.pass('engine supplies Web Bluetooth')
+  const { request } = await import('oro:ipc')
+  const frame = document.createElement('iframe')
+  frame.src = new URL('./frame.html', import.meta.url)
+  document.body.appendChild(frame)
+  const sleep = () => new Promise(resolve => setTimeout(resolve, 25))
   try {
-    const dev = new BluetoothDevice({ id: 'dev-routes' })
-    await dev.watchAdvertisements()
-    await dev.forget()
-    const watchCall = calls.find(
-      (c) => c.route === 'bluetooth.device.watchAdvertisements'
-    )
-    const forgetCall = calls.find((c) => c.route === 'bluetooth.device.forget')
-    t.ok(watchCall, 'watchAdvertisements routed to backend')
-    t.same(
-      watchCall?.params?.deviceId,
-      'dev-routes',
-      'watch call includes deviceId'
-    )
-    t.ok(forgetCall, 'forget routed to backend')
+    const child = frame.contentWindow
+    for (let i = 0; i < 240 && !(child.bluetoothDocumentForTest && child.navigator.bluetooth); ++i) await sleep()
+    t.ok(child.navigator.bluetooth, 'packaged iframe receives the Bluetooth interface automatically')
+    const token = await child.bluetoothDocumentForTest()
+    t.ok(token && token !== globalThis.__oroUSBDocument, 'frame has its own capability')
+    if (child.__oroBluetoothFrame) {
+      const { data: session } = await request('bluetooth.openFrame', { document: globalThis.__oroUSBDocument })
+      const register = () => new Promise((resolve, reject) => {
+        const channel = child.__oroBluetoothFrame
+        const timeout = setTimeout(() => {
+          channel.removeEventListener('message', receive)
+          reject(new Error('Missing WebView frame registration reply'))
+        }, 5000)
+        function receive (event) {
+          const message = JSON.parse(event.data)
+          if (message.challenge !== session.challenge) return
+          clearTimeout(timeout)
+          channel.removeEventListener('message', receive)
+          resolve(message)
+        }
+        channel.addEventListener('message', receive)
+        channel.postMessage(session.challenge)
+      })
+      let claimed
+      try {
+        t.ok(session.challenge && !session.token, 'owner gets a registration challenge')
+        t.ok((await request('bluetooth.getDevices', { document: session.challenge })).err, 'challenge cannot read grants')
+        claimed = await register()
+        t.equal(claimed.id, session.id, 'child receives its session ID')
+        t.ok(claimed.token && claimed.token !== session.challenge, 'child receives a separate device capability')
+        t.ok(!(await register()).token, 'registration challenge is single-use')
+      } finally {
+        await request('bluetooth.closeFrame', { document: session.challenge })
+      }
+      t.ok((await request('bluetooth.getDevices', { document: claimed.token })).err, 'owner can revoke the claimed capability')
+    }
+    t.same(Array.from(await child.navigator.bluetooth.getDevices(), d => d.id),
+      (await navigator.bluetooth.getDevices()).map(d => d.id), 'same origin shares saved grants')
+    frame.allow = "bluetooth 'none'"
+    t.equal(await child.navigator.bluetooth.getAvailability(), false, 'container policy disables availability')
+    const permission = await child.navigator.permissions.query({ name: 'bluetooth' })
+    t.ok(permission.state === 'denied' && !permission.devices.length, 'container policy denies permission')
+    await t.rejects(child.navigator.bluetooth.getDevices(), e => e.name === 'SecurityError', 'disabled frame cannot enumerate grants')
+    frame.remove()
+    let rejected = false
+    for (let i = 0; i < 40 && !rejected; ++i) {
+      await sleep()
+      rejected = (await request('bluetooth.getDevices', { document: token })).err?.name === 'SecurityError'
+    }
+    t.ok(rejected, 'native session is no longer usable')
+
+    frame.removeAttribute('allow')
+    document.body.appendChild(frame)
+    for (let i = 0; i < 240 && !frame.contentWindow.bluetoothDocumentForTest; ++i) await sleep()
+    const nextToken = await frame.contentWindow.bluetoothDocumentForTest()
+    t.ok(nextToken !== token, 'new document receives a fresh session')
+    const oldDocument = frame.contentDocument
+    frame.src = new URL('./frame.html?next', import.meta.url)
+    for (let i = 0; i < 240 && (frame.contentDocument === oldDocument || !frame.contentWindow.bluetoothDocumentForTest); ++i) await sleep()
+    t.ok(frame.contentDocument !== oldDocument, 'frame navigation committed')
+    let revoked = false
+    for (let i = 0; i < 80 && !revoked; ++i) {
+      await sleep()
+      revoked = (await request('bluetooth.getDevices', { document: nextToken })).err?.name === 'SecurityError'
+    }
+    t.ok(revoked, 'frame navigation revokes the previous session')
+    const lastToken = await frame.contentWindow.bluetoothDocumentForTest()
+    frame.setAttribute('sandbox', 'allow-scripts')
+    let sandboxed = false
+    for (let i = 0; i < 80 && !sandboxed; ++i) {
+      await sleep()
+      sandboxed = (await request('bluetooth.getDevices', { document: lastToken })).err?.name === 'SecurityError'
+    }
+    t.ok(sandboxed, 'sandbox without allow-same-origin revokes the session')
   } finally {
-    ipcInstance.request = original
+    frame.remove()
   }
 })

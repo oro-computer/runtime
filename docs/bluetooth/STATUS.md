@@ -1,106 +1,89 @@
-# Web Bluetooth – Project Status
+# Web Bluetooth implementation status
 
-This document tracks the current end-to-end status of Web Bluetooth in Oro Runtime. It is updated as functionality lands across platforms.
+## Application behavior
 
-Last updated: 2025-09-17
+- A user gesture can call `navigator.bluetooth.requestDevice()`. The runtime checks the committed document and `[permissions] allow_bluetooth` at the IPC boundary. Only the native chooser receives nearby device names. Choosing a device grants access to the services listed in the inclusion filters and optional services. An unfiltered request needs `optionalServices` for GATT access.
+- `getDevices()` returns saved grants for the application origin. The device ID is opaque and stable across reloads. `device.forget()` revokes the grant and releases that origin’s connections. Navigation releases the departing document’s connections and subscriptions.
+- A filter matches all its conditions. The list of filters matches any entry, and a matching exclusion removes the device. Names and name prefixes are case-sensitive. Manufacturer and service data support masked byte prefixes. The Oro `servicesMatch` option accepts `all` (default) or `any` for service UUIDs within a filter.
+- The central API covers primary services, characteristics, reads, writes with or without response, notifications and disconnect. A write uses the supplied view’s byte offset and length, up to 512 bytes. The peripheral’s properties and platform packet limits also apply. Repeated service and characteristic UUIDs preserve separate objects, properties, values and subscriptions. Looking up an instance again during the same connection returns the same object. Attribute objects from a previous connection become invalid.
+- Attribute access is filtered by the saved service grant and the Web Bluetooth blocklists. These lists are maintained by the Web Bluetooth Community Group. [GATT UUID registry](https://github.com/WebBluetoothCG/registries/blob/master/gatt_blocklist.txt) · [Manufacturer data registry](https://github.com/WebBluetoothCG/registries/blob/master/manufacturer_data_blocklist.txt)
 
-## Summary
+- A Bluetooth permission query returns a frozen list of matching device objects. The query accepts an opaque device ID and the same name, advertised-service, manufacturer-data and service-data filters used for selection. The chooser saves the selected advertisement for queries after a restart. Older grants retain their ID and name and gain advertisement data when the user selects the device again. Selecting or forgetting a device updates existing permission results for that origin.
+- Successful characteristic reads and notifications update the characteristic value and dispatch `characteristicvaluechanged`. Listeners can capture or receive bubbling events along the path through the service, device and Bluetooth interface. Changes to previously discovered GATT collections can dispatch `serviceadded`, `servicechanged` and `serviceremoved`. Discovery compares native instance identifiers so repeated UUIDs remain distinct. BlueZ, Android 12+ and CoreBluetooth database-change callbacks trigger rediscovery. While a service event listener is registered, the fallback also rechecks the collections the application has discovered. BlueZ adapter signals, Android adapter broadcasts and CoreBluetooth state callbacks drive availability events. Windows samples availability once per second while a listener is registered and can miss transitions between samples.
+- Same-origin frames share origin grants and have separate native Bluetooth sessions. Document and container policy checks run before hardware access. Revoking the container policy, removing a frame or navigating releases its session. On Android, the owner receives a single-use registration challenge. The WebView supplies the sending frame’s origin and a private reply channel. Packaged children and `srcdoc` receive their capability and events through that channel. When Android omits it in an initial `about:blank` document, the authenticated same-origin owner opens a distinct child session and forwards events while the child document and policy remain eligible. The native chooser displays the verified origin on all platforms. Ordinary application navigation sets `referringDevice` to `null`.
+- The fallback evaluates an iframe’s Bluetooth allowlist against its committed origin. A bare `allow="bluetooth"` follows the declared source origin, and an explicit allowlist can name a redirect destination. Cross-origin device access remains open. It requires a trusted decision covering each ancestor and the child’s committed response, followed by a Bluetooth session scoped to that child’s origin and document lifetime. The tested Pixel WebView and WebKitGTK builds did not recognize the `bluetooth` policy feature in a second origin. [Web Bluetooth Permissions Policy integration](https://webbluetoothcg.github.io/web-bluetooth/#permissions-policy)
 
-- API Surface (JS): Implemented and spec-shaped at `navigator.bluetooth` with strict `requestDevice` validation. Notification events are delivered to the exact `BluetoothRemoteGATTCharacteristic` instance as a `DataView` value.
-- IPC + Core Service: New `web_bluetooth` core service with a platform Backend interface. Full IPC routes are in place, including choose/cancel flows and a notification observer bridge.
-- Chooser UX: A default in-page chooser overlay is available to keep `requestDevice` interactive and spec-compliant (user gesture). Apps can override this later.
+## Platform paths
 
-## Platform Status
+| Platform | Discovery and access | GATT |
+| --- | --- | --- |
+| Linux | BlueZ ObjectManager and Adapter1 on the system bus. A GTK dialog selects the device. | BlueZ Device1, GattService1, GattCharacteristic1 and GattDescriptor1 on the service worker queue. D-Bus errors propagate to the caller. |
+| macOS and iOS | CoreBluetooth advertisements and a native sheet or alert. | CoreBluetooth delegates report reads, acknowledged writes, notification configuration and disconnects. A write without response checks the peripheral’s available capacity. |
+| Android | The generated application includes the Kotlin BLE manager. API 31+ requests Nearby Devices permissions. Earlier releases request location for BLE scanning. The Android 12+ manifest declares nearby-device scanning without location use. The native chooser resumes discovery after permission approval. | BluetoothGatt with JNI delivery to the runtime loop. Notification setup waits for the client configuration descriptor write. |
+| Windows | A WinRT advertisement watcher discovers live LE devices. | The Bluetooth GATT APIs use the device interface exposed by Windows. An advertised peripheral without an accessible device interface can appear in the chooser and fail to connect. |
 
-### Apple (macOS/iOS) – CoreBluetooth
+## Verification
 
-- Availability: PoweredOn + `[permissions] allow_bluetooth` gate. ✓
-- requestDevice: Filters (services/name/namePrefix) + chooser events; resolves on selection/cancel/timeout. ✓
-- GATT
-  - Connect/Disconnect with delegate lifecycle. ✓
-  - Discover primary services + characteristics (cached). ✓
-  - readValue → buffered ArrayBuffer path over IPC. ✓
-  - writeValue (with response). ✓
-  - start/stopNotifications with event delivery to JS characteristic instance. ✓
-- Safety/Perf: ARC + RAII, CoreBluetooth on main queue; marshal to loop thread. ✓
+The focused desktop regression suite passed 121 assertions, including origin and port matching, inherited frame access, native session revocation on removal, navigation and sandbox changes, and ordered availability updates. Changing the embedding document’s base URL also revoked a session opened with a relative iframe source while the original child document stayed loaded. A Pixel 11 Pro XL on Android 17 ran the debug application and verified availability, a device-specific permission query, the null navigation referrer, same-origin iframe access and policy-denied iframe access.
 
-Source highlights:
+Packaged documents begin loading Web Bluetooth independently of the filesystem and OS constant caches. On Linux WebKitGTK and after a cold process start on the Pixel, an iframe present in the initial HTML obtained `navigator.bluetooth` and enumerated grants without importing a runtime module.
 
-- `src/runtime/core/services/web_bluetooth/apple.mm`
-- `src/runtime/core/services/web_bluetooth.{hh,cc}`
+On the Pixel and Linux WebKitGTK, both `about:blank` and `srcdoc` obtained separate Bluetooth objects and enumerated the application’s grants. Switching the iframe policy to `bluetooth 'none'` made availability false and grant enumeration reject with `SecurityError`. Restoring the policy restored access. Over the physical radio both inherited frames on the Pixel read battery level `42`. The empty frame wrote and received `48`. The `srcdoc` frame wrote and received `47`, and the parent received zero forwarded Bluetooth events in that check. Each frame restored `42`, forgot the device and left the grant list empty.
 
-### Android – Bluetooth LE GATT
+On a private BlueZ bus the application received both availability events from a 0.7 ms adapter off/on cycle. An inherited empty frame read battery level `42`, wrote `48`, received the matching notification, restored the original value and finished with zero grants. The Pixel registered native listeners in the parent and a packaged child. The Pixel’s own adapter stayed on because it had active connections. An Android 14 x86_64 emulator booted under software CPU emulation and installed the test APK. Its adapter repeatedly remained off after an enable request. Android reported a controller startup failure and an HCI timeout. End-to-end Android adapter power events still need a working, idle adapter.
 
-- Availability: `BluetoothAdapter.isEnabled()` + config gate. ✓
-- Scan + chooser plumbing: Kotlin BLE scanner + JNI -> devicefound/chooserequest events; `requestDevice` resolves on choose/cancel. ✓
-- GATT (connect/discovery/read/write/notify): Pending (in progress next).
+The Pixel also verified that a frame registration challenge cannot enumerate grants or be claimed twice, and that closing the session revokes the child’s capability. An iframe selected the physical Linux peripheral from a chooser displaying the application origin, subscribed to battery-level notifications and received the value `42` following a write. The parent received zero forwarded Bluetooth events. The child then forgot the device.
 
-Source highlights:
+In the [two-origin delegation check](PLAN.md#desktop-fixture), headless Chrome for Testing 151.0.7922.34 on Linux had no top-level `navigator.bluetooth` with default Bluetooth settings. With the reference feature flags enabled, the same binary permitted all five eligible frames and returned `SecurityError` in the other six. Two responses from the same URL produced different decisions when the second response added a denying header. On stock WebKitGTK 2.52.6, the packaged Oro app received both configured loopback origins with their ports intact in the `Permissions-Policy` response header and evaluated the outer iframe allowlist correctly in all eleven cases. Each foreign document loaded and reported that the API was unavailable, including the five eligible cases.
 
-- `src/runtime/bluetooth/ble.kt` (BLE manager: startScan/stopScan)
-- `src/runtime/core/services/web_bluetooth/android_jni.cc` (devicefound bridge)
-- `src/runtime/core/services/web_bluetooth/android.cc` (backend routes)
+The [device-check app](../../test/fixtures/web-bluetooth/app/index.html) ran on stock WebKitGTK 2.52.6 with a private BlueZ peripheral. Both the default launch and a launch with an external URL opened the chooser under `oro://oro.qualification.bluetooth` and read `2a` from the packaged controls. With the external page visible, the controls received a notification after writing `30`, restored `2a`, and enumerated zero saved devices after forgetting the peripheral. The external page reported Bluetooth unavailable throughout.
 
-### Windows – WinRT
+In a separate WebKitGTK 2.52.6 probe, the custom scheme handler sent a denying `Permissions-Policy` header on an `oro://` document. WebKit returned no HTTP headers for that response at the policy decision, commit or load completion. WebKit’s internal navigation response identifies the frame. The public GTK callback exposes the response and a main-frame flag. The web-process extension identifies individual frames, but its outgoing request signal supplies a response only on a redirect. AndroidX’s `NavigationListener` reports main-frame navigations only. Delegation still needs the policy from the actual response bound to the specific child document. [WebKitGTK response decision implementation](https://github.com/WebKit/WebKit/blob/webkitgtk-2.52.6/Source/WebKit/UIProcess/API/glib/WebKitResponsePolicyDecision.cpp) · [WebKit request signal](https://webkitgtk.org/reference/webkitgtk-web-process-extension/stable/signal.WebPage.send-request.html) · [AndroidX NavigationListener](https://developer.android.com/reference/androidx/webkit/NavigationListener) · [Permissions Policy inheritance](https://www.w3.org/TR/permissions-policy-1/#algo-define-inherited-policy-in-container)
 
-- Availability: placeholder (returns false). Pending backend.
-- Full GATT ops + chooser: Pending.
+On the Pixel, a separate loopback origin loaded with the default policy, an explicit iframe Bluetooth allowlist, and that allowlist with a denying response header. All three documents lacked fallback Bluetooth access. A Linux native storage test reopened six origin scopes and recovered the distinct value for each scheme, port and IPv6 authority. The private BlueZ chooser displayed the application origin, and the grant remained available after restarting the application.
 
-Source highlight:
+A Linux WebKitGTK run with a private BlueZ peripheral verified that permission filters still matched the saved advertisement after terminating and restarting the application. A same-origin iframe read a characteristic, a policy-denied frame reported denied permission, and removing the first frame revoked its native session while its parent remained connected. A second fixture run changed the GATT database while connected, observed all three service lifecycle events, checked the removed service reference and observed both adapter power transitions.
 
-- `src/runtime/core/services/web_bluetooth/win.cc` (stub backend)
+The JavaScript-only device-check application was built against the rebuilt Linux runtime and exercised in WebKitGTK with a private BlueZ peripheral. The native chooser selected the peripheral, the application read `2a`, and a write of `01 02` produced a notification and the same subsequent read value. The D-Bus trace recorded both `request` and `command` writes and successful start and stop notification calls. The application disconnected, reconnected, recovered its saved grant after a process restart, forgot it and enumerated zero devices. Cancelling a subsequent chooser also left enumeration empty.
 
-### Linux – BlueZ (D‑Bus)
+The three registered Bluetooth regression files passed all 25 assertions in the desktop test runner with SDK `0.2.1 (07b08ad9)` and again with the Linux fixes below.
 
-- Availability: placeholder (returns false). Pending backend.
-- Full GATT ops + chooser: Pending.
+On Pop!_OS 24.04 with BlueZ 5.72, a JavaScript-only Oro desktop app connected over the host radio to a Pixel 11 Pro XL advertising a test GATT service. The first run exposed a race between connection and service discovery. The Linux backend now waits for `Device1.ServicesResolved` before resolving `gatt.connect()`. The private BlueZ fixture also delays publishing its attributes so an immediate service lookup exercises this ordering. [BlueZ Device API](https://bluez.readthedocs.io/en/latest/device-api/)
 
-Source highlight:
+Two Linux windows shared the same physical peripheral. Both received `01 02` after a write with response. Closing one window left the other subscribed, and a write without response delivered `03 04`. The Pixel recorded one subscription enable and one disable for the two windows. After the final unsubscribe, a write of `05 06` remained readable without another notification. Navigating a window with its GTK chooser open dismissed the chooser and the new document enumerated zero grants. This passed with both the physical Pixel and the private BlueZ fixture. A separate fixture run disconnected during service discovery. The pending connection rejected with `NetworkError` and the next connection succeeded.
 
-- `src/runtime/core/services/web_bluetooth/linux.cc` (stub backend)
+When BlueZ disconnected the physical link outside the app, the Linux client received `gattserverdisconnected` and the original characteristic rejected reads with `InvalidStateError`. The unpaired Pixel advertised again at a different address. Connecting with the old grant returned `NetworkError`. The chooser excluded the disconnected cached entry and selecting the current advertisement created a new grant. The app read `05 06`, received a `07 08` notification, and confirmed that the old characteristic still rejected reads. Forgetting both grants left enumeration empty. A private BlueZ check held the first connection request open past its timeout. The runtime cancelled that attempt and the next connection read `2a` successfully.
 
-## JS API + Chooser
+On a Pixel 11 Pro XL running Android 17 (API 37), the JavaScript-only device-check app ran from a signed arm64 debug APK built with NDK 29. **Choose device** opened the Nearby devices permission prompt. After approval, **Search again** found **Oro BLE Check**, a connectable GATT peripheral advertised by the Linux host over its physical radio.
 
-- `api/internal/bluetooth-web.js` installs `navigator.bluetooth` and defines spec-shaped classes (`Bluetooth`, `BluetoothDevice`, `BluetoothRemoteGATTServer/Service/Characteristic`).
-- `requestDevice` options are validated per spec:
-  - `filters` vs `acceptAllDevices` exclusivity
-  - Non-empty `filters` required if not accepting all devices
-  - Each filter contains services/name/namePrefix/manufacturerData
-  - `optionalServices` entries are UUID strings/numbers
-- Chooser overlay listens to:
-  - `bluetooth.chooserequest` – show overlay
-  - `bluetooth.devicefound` – append device row
-  - `bluetooth.chooseDevice` – finalize selection via IPC
-  - `bluetooth.cancelRequest` – cancel/close overlay
+The Pixel read `2a`, subscribed, wrote `01 02` with response and `03 04` without response, and received a matching notification and readback for each write. After unsubscribing, writing `05 06` updated the readback without delivering a notification. The app disconnected and reconnected, then recovered the same opaque device ID after a process restart and read `05 06` again. Forgetting the connected device disconnected it and left zero grants after another restart. Cancelling a fresh chooser returned `NotFoundError` and left the grant list empty.
 
-## Build Integration
+On the same Pixel, denying Nearby devices returned `NotAllowedError` and left zero saved devices. Retrying from **Choose device** and allowing the permission opened the chooser. Cancelling still left zero saved devices.
 
-- Apple: Objective‑C++ backend compiled (`.mm`) via `bin/build-runtime-library.sh` glob inclusion.
-- Android: Kotlin sources under `src/` included by Gradle sourceSets; no extra wiring required. JNI bridge C++ file is compiled by existing core globs.
-- Entitlements/Plist (Apple): Restored CoreBluetooth frameworks/usage strings; background modes and capabilities gated by `[permissions] allow_bluetooth`.
+The Pixel also detected a disconnect initiated by the peripheral and a separate power cycle of the host Bluetooth adapter. In both cases `gatt.connected` became false and the old characteristic rejected reads with `InvalidStateError`, including after reconnection. The first reconnect after the power cycle returned `NetworkError` while the peripheral was unavailable. Once the host registered its advertisement again, the Pixel reconnected with the original grant, read the restarted peripheral's value (`55`) and received a fresh `0c 0d` notification after resubscribing.
 
-## Known Limitations (Current)
+On an Android 11 (API 30) x86_64 emulator, instrumentation invoked the generated app's Bluetooth permission helper. Android presented the Location prompt, reported `ACCESS_FINE_LOCATION` denied after **Deny**, and granted it after **While using the app**. The emulator's stock WebView 83 lacked the document-start support Oro requires. Updated WebViews 113 and 124 exited in the renderer before the app could call `navigator.bluetooth.requestDevice()`. A standalone Android app loading local HTML on WebView 124 also reported a renderer crash on this software-emulated image.
 
-- Android: GATT connect/discovery/read/write/notify pending. Permissions (API 31+) not yet wired.
-- Windows/Linux: Backends are stubs pending full implementations.
-- Chooser: Default overlay is minimal; product teams may want to style/override it.
+The Android 11 run also exposed a startup crash while native code was opening a packaged asset. The application now retains the Java asset manager it passes to the NDK for the life of the process. After garbage collection, the rebuilt runtime's native scheme handler returned the expected contents of both `/index.html` and `/check.js` on the emulator.
 
-## Immediate Next Steps
+On a fresh API 30 run, the current x86_64 device-check APK passed the native Location denial and retry checks. After permission approval, instrumentation in the app called Oro’s Kotlin advertisement-watch entry point and confirmed that it started and stopped scanning. A separate Android scan callback in the same app received the AOSP simulator’s `gDevice-beacon` advertisement. With software CPU emulation and the expanded x86 CPU feature set, both WebView 124.0.6367.219 and 145.0.7632.218 crashed their renderer while a standalone app loaded local HTML. The device-check app also recorded a renderer crash with WebView 145 before JavaScript could be exercised. The Android 11 JavaScript permission flow and physical GATT transfers remain unverified. These checks are optional for this release.
 
-1. Android GATT end-to-end
-   - Permissions (API 31+), ScanFilters per spec
-   - Connect/discover (cache), MTU negotiation
-   - readValue/writeValue (with/without response)
-   - start/stopNotifications + disconnection events
-   - RAII for JNI refs; marshaling to loop; notification backpressure
-2. Windows (WinRT) backend
-3. Linux (BlueZ) backend
+The signed Android arm64 debug APK was rebuilt from the same installed SDK and the Pixel repeated both write modes, notification delivery, unsubscribe, disconnect, reconnect and forget against the Linux peripheral. Final enumeration returned zero saved devices.
 
-## Validation
+All 35 assertions in the three desktop Bluetooth test files passed after adding duplicate-UUID coverage. The JavaScript-only app also passed a native Linux run with two primary battery services and three battery-level characteristics on a private BlueZ bus. Each write reached its selected instance. Unsubscribing one sibling preserved delivery to the other, and reconnecting invalidated the original characteristic. Native IPC rejected a characteristic belonging to the other service, a malformed selector and an ungranted service UUID. A UUID-only read still returned the first matching value.
 
-- Desktop/iOS: `npm test` / `npm run test:ios-simulator`
-- Android: `npm run test:android`
-- Manual:
-  - Verify `navigator.bluetooth.getAvailability()`
-  - Run `requestDevice()` with filtered UUIDs; confirm chooser and selection
-  - Connect, list services/characteristics, read/write, notifications (Apple)
+The Pixel 11 Pro XL passed the same duplicate-UUID check over the physical radio. The Linux peripheral recorded independent readbacks of `70`, `71` and `62`, three separate subscriptions and restoration of the original values `2a`, `31` and `42`. During qualification, Android 17 threw while copying a scan record's service-data entry set. The scanner now copies each UUID and payload together during iteration. The Pixel selected the physical fixture using two simultaneous service-data filters matching `180a=01` and `180f=2a`.
+
+The desktop Bluetooth regression run passed all 58 assertions after adding included services, descriptors and advertisement events. On the private BlueZ bus and on a physical Pixel 11 Pro XL connected to the Linux peripheral, the JavaScript-only fixture received an advertisement, aborted its watch, discovered a secondary service and addressed two descriptors with the same UUID independently. Both clients read back `64` and `65`, restored the original values and observed `InvalidStateError` on a retained descriptor after disconnect. Immediately after installing the final Android APK, one saved-device run reached the fixture’s 20-second advertisement timeout. The Pixel then passed from the chooser, from its saved grant and from the same grant after restarting the app. The final grant list was empty after forgetting the fixture.
+
+A two-window Linux run checked data access and watch lifetime on the private BlueZ bus. The runtime withheld ungranted service and manufacturer data and a blocklisted manufacturer payload. Looking up an ungranted included service and writing the client configuration descriptor rejected with `SecurityError`. Aborting the first window’s watch preserved advertisements in the second. Forgetting the device ended the second watch.
+
+Native build and execution checks for macOS, iOS and Windows remain open.
+
+## Current limits
+
+- The fallback requires a committed, eligible app document and a same-origin ancestor chain. An inherited frame also needs permission to run the packaged Bluetooth module under its sandbox and content security policy.
+- A connected service exposes `getIncludedService()` and `getIncludedServices()`. Both the parent and included service must be granted. Characteristics expose `getDescriptor()` and `getDescriptors()`. Descriptor writes accept up to 512 bytes and enforce the GATT blocklist, including the protected client and server configuration descriptors. CoreBluetooth descriptor reads return `NotSupportedError` when the framework exposes a value that cannot be represented as bytes.
+- A granted device can call `watchAdvertisements({ signal })` without connecting. The `advertisementreceived` event carries the device and available radio metadata. Service UUIDs and service data are limited to the service grant. Manufacturer data is limited to granted company identifiers from the request filters or `optionalManufacturerData`, with blocklisted payloads withheld. Abort the signal to stop watching.
+- `timeoutMs` bounds a discovery attempt. The project setting `web_bluetooth_timeout_ms` supplies the default override. The native list offers another scan when the desired peripheral has not appeared. Once the list is open the user can take time to select or cancel.
+- Physical radio behavior, operating-system permission prompts and device-specific write limits require the platform checks in the [qualification plan](PLAN.md).

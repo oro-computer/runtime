@@ -68,7 +68,8 @@ export const types = Enumeration.from([
   'camera',
   'microphone',
   'local-network',
-  'usb'
+  'usb',
+  'bluetooth'
 ])
 
 /**
@@ -96,6 +97,8 @@ class PermissionStatus extends EventTarget {
     this.#name = name
     this.#state = initialState
     this.#signal = options?.signal ?? null
+
+    if (name === 'bluetooth') return
 
     this.#removePermissionChangeListener = hooks.onPermissionChange((event) => {
       const { detail } = event
@@ -167,8 +170,8 @@ class PermissionStatus extends EventTarget {
       this.removeEventListener('change', this.#onchange)
     }
 
-    if (typeof onchange === 'function') {
-      this.#onchange = onchange
+    this.#onchange = typeof onchange === 'function' ? onchange : null
+    if (this.#onchange) {
       this.addEventListener('change', onchange)
     }
   }
@@ -212,11 +215,57 @@ class USBPermissionResult extends PermissionStatus {
   get devices () { return this.#devices }
 }
 
+const bluetoothResults = new Set()
+const bluetoothResultCleanup = new FinalizationRegistry(ref => bluetoothResults.delete(ref))
+globalThis.addEventListener?.('bluetooth.grantschanged', () => {
+  for (const ref of bluetoothResults) {
+    const result = ref.deref()
+    if (result) result.refresh().catch(() => {})
+    else bluetoothResults.delete(ref)
+  }
+})
+
+/** The matching device grants and permission state for a Bluetooth descriptor. */
+export class BluetoothPermissionResult extends PermissionStatus {
+  #read
+  #devices
+  #state
+  #revision = 0
+
+  /** @ignore */
+  constructor (snapshot, read) {
+    super('bluetooth', snapshot.state)
+    this.#state = snapshot.state
+    this.#devices = Object.freeze(snapshot.devices)
+    this.#read = read
+    const ref = new WeakRef(this)
+    bluetoothResults.add(ref)
+    bluetoothResultCleanup.register(this, ref)
+  }
+
+  get state () { return this.#state }
+
+  /** @returns {readonly import('./bluetooth-web.js').BluetoothDevice[]} */
+  get devices () { return this.#devices }
+
+  /** @ignore */
+  async refresh () {
+    const revision = ++this.#revision
+    const { state, devices } = await this.#read()
+    if (revision !== this.#revision) return
+    if (state === this.#state && devices.length === this.#devices.length &&
+      devices.every((device, i) => device === this.#devices[i])) return
+    this.#devices = Object.freeze(devices)
+    this.#state = state
+    this.dispatchEvent(new Event('change'))
+  }
+}
+
 /**
  * Query for a permission status.
  * The Android-only `local-network` permission reports access to LAN hosts.
  * On Android versions or app targets below API 37 it is already granted.
- * @param {PermissionDescriptor} descriptor
+ * @param {PermissionDescriptor|import('./bluetooth-web.js').BluetoothPermissionDescriptor} descriptor
  * @param {object=} [options]
  * @param {?AbortSignal} [options.signal = null]
  * @return {Promise<PermissionStatus>}
@@ -252,6 +301,15 @@ export async function query (descriptor, options) {
         "Failed to read the 'name' property from 'PermissionDescriptor': " +
         `The provided value '${name}' is not a valid enum value of type PermissionName.`
     )
+  }
+
+  if (name === 'bluetooth') {
+    const { Bluetooth, bluetoothPermissionReader } = await import('./bluetooth-web.js')
+    if (globalThis.navigator?.bluetooth && !(navigator.bluetooth instanceof Bluetooth) && platform.query) {
+      return platform.query(descriptor)
+    }
+    const read = bluetoothPermissionReader(descriptor)
+    return new BluetoothPermissionResult(await read(), read)
   }
 
   if (name === 'usb') {

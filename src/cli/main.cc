@@ -4315,6 +4315,7 @@ static Vector<String> androidRuntimeSourceCatalog () {
     "src/runtime/ipc/message.kt",
     "src/runtime/securestorage/secure_storage.kt",
     "src/runtime/usb/usb.kt",
+    "src/runtime/bluetooth/ble.kt",
     "src/runtime/webview.kt",
     "src/runtime/webview/navigator.kt",
     "src/runtime/webview/scheme_handlers.kt",
@@ -9751,6 +9752,18 @@ int main (int argc, char* argv[]) {
           "android:foregroundServiceType=\"specialUse\" android:stopWithTask=\"false\">"
           "<property android:name=\"android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE\" android:value=\"" + subtype + "\" />"
           "</service>";
+      }
+
+      if (settings["permissions_allow_bluetooth"] != "false") {
+        manifestContext["android_manifest_xml_permissions"] +=
+          "  <uses-permission android:name=\"android.permission.BLUETOOTH_SCAN\" android:usesPermissionFlags=\"neverForLocation\" />\n"
+          "  <uses-permission android:name=\"android.permission.BLUETOOTH_CONNECT\" />\n"
+          "  <uses-permission android:name=\"android.permission.BLUETOOTH\" android:maxSdkVersion=\"30\" />\n"
+          "  <uses-permission android:name=\"android.permission.BLUETOOTH_ADMIN\" android:maxSdkVersion=\"30\" />\n";
+        if (settings["permissions_allow_geolocation"] != "true") {
+          manifestContext["android_manifest_xml_permissions"] +=
+            "  <uses-permission android:name=\"android.permission.ACCESS_FINE_LOCATION\" android:maxSdkVersion=\"30\" />\n";
+        }
       }
 
       if (settings["permissions_allow_usb"] == "true") {

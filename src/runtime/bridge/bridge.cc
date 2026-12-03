@@ -125,8 +125,6 @@ export * from '{{url}}'
         }
       }
     }
-
-    // Bluetooth removed; no-op handlers previously attached here.
   }
 
   void Bridge::setUSBDocument (const String& url) {
@@ -141,12 +139,19 @@ export * from '{{url}}'
       }
     }
     uint64_t previous;
+    decltype(bluetoothFrames) retired;
     {
       Lock lock(usbDocumentMutex);
+      retired.swap(bluetoothFrames);
       previous = usbDocument.exchange(document);
       usbDocumentToken = token;
+      committedHardwareOrigin = document ? location.scheme + "://" + string::toLowerCase(location.hostname) : "";
     }
-    if (previous) getRuntime()->services.usb.disconnectClient(previous);
+    releaseBluetoothFrames(retired);
+    if (previous) {
+      getRuntime()->services.bluetooth.disconnectClient(previous);
+      getRuntime()->services.usb.disconnectClient(previous);
+    }
     if (!document) return;
     // The WebView evaluates in the main frame. Check the live origin again at delivery.
     const JSON::Object payload = JSON::Object::Entries{
@@ -159,6 +164,101 @@ export * from '{{url}}'
     })( )JS" + payload.str() + ")");
   }
 
+  JSON::Object Bridge::openBluetoothFrame (const String& parentToken, bool ownerChannel) {
+    Lock lock(usbDocumentMutex);
+    if (!usbDocument.load() || parentToken != usbDocumentToken || bluetoothFrames.size() >= 128) return {};
+    Vector<uint8_t> secret(16);
+    if (uv_random(nullptr, nullptr, secret.data(), secret.size(), 0, nullptr) != 0) return {};
+    const auto token = bytes::encodeHexString(secret);
+    const auto id = rand64();
+    if (!id || id == usbDocument.load()) return {};
+    for (const auto& frame : bluetoothFrames) {
+      if (frame.second.id == id) return {};
+    }
+#if ORO_RUNTIME_PLATFORM_ANDROID
+    if (!bluetoothFrames.emplace(token, BluetoothFrame{id, committedHardwareOrigin, "", {}, ownerChannel}).second) return {};
+    return JSON::Object::Entries{{"challenge", token}, {"id", std::to_string(id)}};
+#else
+    if (!bluetoothFrames.emplace(token, BluetoothFrame{id, committedHardwareOrigin, token}).second) return {};
+    return JSON::Object::Entries{{"token", token}, {"id", std::to_string(id)}};
+#endif
+  }
+
+#if ORO_RUNTIME_PLATFORM_ANDROID
+  JSON::Object Bridge::claimBluetoothFrame (const String& challenge, const String& origin, bool mainFrame, Function<void(const String&)> reply) {
+    Lock lock(usbDocumentMutex);
+    const auto frame = bluetoothFrames.find(challenge);
+    if (!usbDocument.load() || frame == bluetoothFrames.end() || origin != frame->second.origin || mainFrame != frame->second.ownerChannel ||
+        !frame->second.token.empty() || !reply) return {};
+    Vector<uint8_t> secret(16);
+    if (uv_random(nullptr, nullptr, secret.data(), secret.size(), 0, nullptr) != 0) return {};
+    frame->second.token = bytes::encodeHexString(secret);
+    frame->second.reply = std::move(reply);
+    return JSON::Object::Entries{{"id", std::to_string(frame->second.id)}, {"token", frame->second.token}};
+  }
+#endif
+
+  uint64_t Bridge::bluetoothDocumentForToken (const String& token) {
+    Lock lock(usbDocumentMutex);
+    if (!usbDocument.load() || token.empty()) return 0;
+    if (token == usbDocumentToken) return usbDocument.load();
+    for (const auto& [key, frame] : bluetoothFrames) {
+      if (frame.token == token) return frame.id;
+    }
+    return 0;
+  }
+
+  void Bridge::closeBluetoothFrame (const String& token) {
+    decltype(bluetoothFrames)::node_type frame;
+    {
+      Lock lock(usbDocumentMutex);
+      frame = bluetoothFrames.extract(token);
+    }
+    if (!frame.empty()) getRuntime()->services.bluetooth.disconnectClient(frame.mapped().id);
+  }
+
+  void Bridge::releaseBluetoothFrames (const Map<String, BluetoothFrame>& frames) {
+    for (const auto& frame : frames) getRuntime()->services.bluetooth.disconnectClient(frame.second.id);
+  }
+
+  String Bridge::hardwareOrigin (uint64_t document) {
+    Lock lock(usbDocumentMutex);
+    if (!document || !usbDocument.load()) return "";
+    if (document == usbDocument.load()) return committedHardwareOrigin;
+    for (const auto& frame : bluetoothFrames) {
+      if (frame.second.id == document && !frame.second.token.empty()) return frame.second.origin;
+    }
+    return "";
+  }
+
+  bool Bridge::emitToDocument (uint64_t document, const String& event, const JSON::Any& detail) {
+    String token;
+    String name = event;
+    JSON::Any payload = detail;
+    {
+      Lock lock(usbDocumentMutex);
+      if (!document || !usbDocument.load()) return false;
+      if (document != usbDocument.load()) {
+        const auto frame = std::find_if(bluetoothFrames.begin(), bluetoothFrames.end(),
+          [document](const auto& entry) { return entry.second.id == document; });
+        if (frame == bluetoothFrames.end()) return false;
+#if ORO_RUNTIME_PLATFORM_ANDROID
+        if (!frame->second.reply) return false;
+        frame->second.reply(JSON::Object(JSON::Object::Entries{
+          {"id", std::to_string(document)}, {"event", event}, {"detail", detail}
+        }).str());
+        return true;
+#else
+        name = "bluetooth.frameevent";
+        payload = JSON::Object::Entries{{"frame", std::to_string(document)}, {"name", event}, {"detail", detail}};
+#endif
+      }
+      token = usbDocumentToken;
+    }
+    const auto script = getEmitToRenderProcessJavaScript(name, encodeURIComponent(payload.str()));
+    return evaluateJavaScript("if (globalThis.__oroUSBDocument === " + JSON::String(token).str() + ") {" + script + "}");
+  }
+
   uint64_t Bridge::usbDocumentForToken (const String& token) {
     Lock lock(usbDocumentMutex);
     return !token.empty() && token == usbDocumentToken ? usbDocument.load() : 0;
@@ -169,14 +269,17 @@ export * from '{{url}}'
 
     auto app = App::sharedApplication();
     if (app) {
-      if (const auto document = usbDocument.exchange(0)) app->runtime.services.usb.disconnectClient(document);
-      auto &svc = app->runtime.services.bluetooth;
+      decltype(bluetoothFrames) retired;
+      uint64_t document;
       {
-        Lock lock(this->bluetoothMutex);
-        for (auto& entry : this->bluetoothSubscriptions) {
-          svc.removeCharacteristicObserver(entry.second.observerId);
-        }
-        this->bluetoothSubscriptions.clear();
+        Lock lock(usbDocumentMutex);
+        retired.swap(bluetoothFrames);
+        document = usbDocument.exchange(0);
+      }
+      releaseBluetoothFrames(retired);
+      if (document) {
+        app->runtime.services.bluetooth.disconnectClient(document);
+        app->runtime.services.usb.disconnectClient(document);
       }
     }
     if (app && !app->shouldExit) {

@@ -2,12 +2,12 @@
  * Query for a permission status.
  * The Android-only `local-network` permission reports access to LAN hosts.
  * On Android versions or app targets below API 37 it is already granted.
- * @param {PermissionDescriptor} descriptor
+ * @param {PermissionDescriptor|import('./bluetooth-web.js').BluetoothPermissionDescriptor} descriptor
  * @param {object=} [options]
  * @param {?AbortSignal} [options.signal = null]
  * @return {Promise<PermissionStatus>}
  */
-export function query(descriptor: PermissionDescriptor, options?: object | undefined, ...args: any[]): Promise<PermissionStatus>;
+export function query(descriptor: PermissionDescriptor | import("./bluetooth-web.js").BluetoothPermissionDescriptor, options?: object | undefined, ...args: any[]): Promise<PermissionStatus>;
 /**
  * Request a permission to be granted.
  * Request Android's `local-network` permission before connecting to LAN hosts.
@@ -32,6 +32,17 @@ export function request(descriptor: PermissionDescriptor, options?: object | und
  * @ignore
  */
 export const types: Enumeration;
+/** The matching device grants and permission state for a Bluetooth descriptor. */
+export class BluetoothPermissionResult extends PermissionStatus {
+    /** @ignore */
+    constructor(snapshot: any, read: any);
+    get state(): any;
+    /** @returns {readonly import('./bluetooth-web.js').BluetoothDevice[]} */
+    get devices(): readonly import("./bluetooth-web.js").BluetoothDevice[];
+    /** @ignore */
+    refresh(): Promise<void>;
+    #private;
+}
 declare const _default: any;
 export default _default;
 export type PermissionDescriptor = {

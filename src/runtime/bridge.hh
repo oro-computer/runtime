@@ -48,11 +48,20 @@ namespace oro::runtime::bridge {
       // A nonzero ID belongs to one committed application document.
       Atomic<uint64_t> usbDocument = 0;
       void setUSBDocument (const String& url);
+      String hardwareOrigin (uint64_t document);
+      bool emitToDocument (uint64_t document, const String& event, const JSON::Any& detail);
+      uint64_t bluetoothDocumentForToken (const String& token);
+      JSON::Object openBluetoothFrame (const String& parentToken, bool ownerChannel);
+      void closeBluetoothFrame (const String& token);
+#if ORO_RUNTIME_PLATFORM_ANDROID
+      JSON::Object claimBluetoothFrame (const String& challenge, const String& origin, bool mainFrame, Function<void(const String&)> reply);
+#endif
       uint64_t usbDocumentForToken (const String& token);
 
     private:
       Mutex usbDocumentMutex;
       String usbDocumentToken;
+      String committedHardwareOrigin;
 
     public:
       DispatchHandler dispatchHandler = nullptr;
@@ -64,18 +73,6 @@ namespace oro::runtime::bridge {
       webview::SchemeHandlers schemeHandlers;
       webview::Navigator navigator;
       ipc::Router router;
-
-      struct BluetoothSubscription {
-        uint64_t observerId = 0;
-        size_t refCount = 0;
-        String deviceId;
-        String serviceId;
-        String characteristicId;
-        bool pending = false;
-      };
-
-      Mutex bluetoothMutex;
-      Map<String, BluetoothSubscription> bluetoothSubscriptions;
 
       // Service Worker streaming state (public for internal runtime cooperation)
       // Pending map: key = `${clientId}|${scheme}|${hostname}|${pathname}|${query}`
@@ -113,6 +110,19 @@ namespace oro::runtime::bridge {
       bool dispatch (const context::DispatchCallback) override;
       // `webview::IBridge`
       bool navigate (const String& url) override;
+
+    private:
+      struct BluetoothFrame {
+        uint64_t id;
+        String origin;
+        String token;
+#if ORO_RUNTIME_PLATFORM_ANDROID
+        Function<void(const String&)> reply;
+        bool ownerChannel;
+#endif
+      };
+      Map<String, BluetoothFrame> bluetoothFrames;
+      void releaseBluetoothFrames (const Map<String, BluetoothFrame>& frames);
   };
 
   class Manager {

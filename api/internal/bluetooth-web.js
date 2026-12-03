@@ -1,8 +1,205 @@
-/* global EventTarget */
-// Web Bluetooth (scaffold)
-// Spec: https://bluetoothcg.github.io/web-bluetooth/
+/* global EventTarget, DOMException, MutationObserver */
+// Web Bluetooth for the committed application document.
 
-import ipc, { maybeMakeError } from '../ipc.js'
+import { CharacteristicEventTarget, ServiceEventTarget, DeviceEventTarget, ValueEvent, setEventParent, onObservation, getHandler, setHandler } from './bluetooth-events.js'
+import { allowsBluetooth, bluetoothDocument, bluetoothDocumentOwner, checkBluetoothPolicy, inheritedBluetoothDocument, inheritedBluetoothRequest, installBluetoothFrameOwner } from './bluetooth-document.js'
+import { BluetoothUUID } from './bluetooth-uuid.js'
+
+const inherited = inheritedBluetoothDocument() && !!bluetoothDocumentOwner()
+const { default: ipc, maybeMakeError } = inherited
+  ? {
+      default: {
+        request: inheritedBluetoothRequest,
+        write: (command, params, bytes) => inheritedBluetoothRequest(command, params, null, bytes)
+      },
+      maybeMakeError: error => new DOMException(error.message, error.name ?? error.type)
+    }
+  : await import('../ipc.js')
+const { BluetoothPermissionResult } = inherited ? globalThis.top : await import('./permissions.js')
+
+/**
+ * @typedef {string|number} BluetoothUUIDValue
+ * @typedef {{ dataPrefix?: BufferSource|number[], mask?: BufferSource|number[], dataMask?: BufferSource|number[] }} BluetoothDataFilter
+ * @typedef {{ services?: BluetoothUUIDValue[], name?: string, namePrefix?: string, manufacturerData?: (BluetoothDataFilter & { companyIdentifier: number })[], serviceData?: (BluetoothDataFilter & { service: BluetoothUUIDValue })[] }} BluetoothDeviceFilter
+ * @typedef {{ acceptAllDevices?: boolean, filters?: BluetoothDeviceFilter[], exclusionFilters?: BluetoothDeviceFilter[], optionalServices?: BluetoothUUIDValue[], optionalManufacturerData?: number[], servicesMatch?: 'all'|'any', timeoutMs?: number }} BluetoothRequestOptions
+ */
+
+const devices = new Map()
+const characteristics = new Map()
+const characteristicValues = new WeakMap()
+const instanceIds = new WeakMap()
+const descriptors = new WeakMap()
+const watches = new WeakMap()
+const discovery = new WeakMap()
+const invalidAttributes = new WeakSet()
+const serviceObservers = new WeakMap()
+let observedTargets = 0
+let stopServiceObserver
+
+function stopObservingTarget () {
+  if (--observedTargets === 0) {
+    stopServiceObserver?.()
+    stopServiceObserver = null
+  }
+}
+
+const abandonedObservers = new FinalizationRegistry(stopObservingTarget)
+
+const refreshes = new WeakMap()
+
+async function refreshDevice (device, active, observedOnly) {
+  const server = device.gatt
+  const queries = discovery.get(server)
+  if (!queries || !server.connected) return
+  const pending = refreshes.get(server)
+  if (pending) {
+    if (!observedOnly) pending.changed = true
+    return
+  }
+  const state = { changed: false }
+  refreshes.set(server, state)
+  try {
+    const all = !observedOnly || serviceObservers.has(device) || serviceObservers.has(deviceOwners.get(device))
+    const observedService = [...server._services.values()].some(service => serviceObservers.has(service))
+    for (const [owner, collections] of queries) {
+      if (!all && !serviceObservers.has(owner.service ?? owner) && !(owner === server && observedService)) continue
+      for (const collection of collections.values()) {
+        for (const read of collection.reads.values()) {
+          if (!active() || discovery.get(server) !== queries) return
+          if (!queries.has(owner)) break
+          try { await read() } catch { /* Keep the last successful discovery. */ }
+        }
+      }
+    }
+  } finally {
+    refreshes.delete(server)
+    if (state.changed && discovery.get(server) === queries) {
+      queueMicrotask(() => refreshDevice(device, () => true, false))
+    }
+  }
+}
+
+async function refreshObservedServices (active) {
+  for (const device of devices.values()) {
+    if (!active()) return
+    await refreshDevice(device, active, true)
+  }
+}
+
+function observeServiceEvents (target) {
+  for (const type of ['serviceadded', 'servicechanged', 'serviceremoved']) {
+    onObservation(target, type, () => {
+      if (!serviceObservers.has(target)) {
+        ++observedTargets
+        abandonedObservers.register(target, null, target)
+      }
+      serviceObservers.set(target, (serviceObservers.get(target) ?? 0) + 1)
+      stopServiceObserver ??= observeChanges(refreshObservedServices)
+      return () => {
+        const count = serviceObservers.get(target) - 1
+        if (count) {
+          serviceObservers.set(target, count)
+        } else {
+          serviceObservers.delete(target)
+          abandonedObservers.unregister(target)
+          stopObservingTarget()
+        }
+      }
+    })
+  }
+}
+
+const deviceOwners = new WeakMap()
+
+function invalidateAttribute (attribute, server) {
+  invalidAttributes.add(attribute)
+  discovery.get(server)?.delete(attribute)
+  if (attribute instanceof BluetoothRemoteGATTService) {
+    server._services.delete(instanceIds.get(attribute))
+    for (const ch of characteristics.values()) {
+      if (ch.service === attribute) invalidateAttribute(ch, server)
+    }
+  } else if (attribute instanceof BluetoothRemoteGATTCharacteristic) {
+    characteristics.delete(keyFor(attribute.service.device.id, instanceIds.get(attribute.service), instanceIds.get(attribute)))
+    setEventParent(attribute, null)
+  } else {
+    descriptors.get(attribute.characteristic)?.delete(instanceIds.get(attribute))
+  }
+}
+
+// Compare only the portion covered by a successful discovery. A filtered result
+// cannot remove an unrelated service or a sibling with a different UUID.
+function recordDiscovery (server, owner, method, uuid, result) {
+  if (!discovery.has(server)) discovery.set(server, new Map())
+  const queries = discovery.get(server)
+  if (!queries.has(owner)) queries.set(owner, new Map())
+  const collections = queries.get(owner)
+  if (!collections.has(method)) collections.set(method, { known: new Map(), reads: new Map() })
+  const { known, reads } = collections.get(method)
+  const current = new Set(result)
+  const primary = method === 'getPrimaryServices'
+  const included = method === 'getIncludedServices'
+  let changed = false
+  const events = []
+  for (const attribute of known.keys()) {
+    if ((uuid && attribute.uuid !== uuid) || current.has(attribute)) continue
+    known.delete(attribute)
+    if (!included) invalidateAttribute(attribute, server)
+    if (primary) events.push([attribute, 'serviceremoved'])
+    else changed = true
+  }
+  for (const attribute of result) {
+    const flags = attribute.properties ? JSON.stringify(attribute.properties) : ''
+    if (known.has(attribute)) {
+      if (known.get(attribute) !== flags) changed = true
+    } else if (reads.has('') || reads.has(attribute.uuid)) {
+      if (primary) events.push([attribute, 'serviceadded'])
+      else changed = true
+    }
+    known.set(attribute, flags)
+  }
+  if (!reads.has('')) {
+    if (!uuid) reads.clear()
+    reads.set(uuid ?? '', () => owner[method](uuid || undefined))
+  }
+  if (changed) events.push([owner.service ?? owner, 'servicechanged'])
+  for (const [target, type] of events) {
+    target.dispatchEvent(new Event(type, { bubbles: true }))
+    if (type === 'serviceremoved') setEventParent(target, null)
+  }
+  return result
+}
+
+function requireAttributes (items) {
+  if (!items.length) throw new DOMException('No matching Bluetooth attribute', 'NotFoundError')
+  return items
+}
+const keyFor = (id, service, characteristic) => [id, service, characteristic].join('|')
+let lastActivation = -Infinity
+
+async function requestBluetooth (route, params = {}, options) {
+  checkBluetoothPolicy()
+  return ipc.request(route, { ...params, document: await bluetoothDocument() }, options)
+}
+
+function checkActivation () {
+  if (!(navigator.userActivation?.isActive ?? (performance.now() - lastActivation < 5000))) {
+    throw new DOMException('Selecting a Bluetooth device requires user activation', 'SecurityError')
+  }
+}
+
+function deviceFor (detail, bluetooth) {
+  let device = devices.get(detail.id)
+  if (!device) {
+    device = new BluetoothDevice(detail)
+    setEventParent(device, bluetooth)
+    deviceOwners.set(device, bluetooth)
+    devices.set(detail.id, device)
+  } else {
+    updateDeviceMetadataFromDetail(device, detail)
+  }
+  return device
+}
 
 const clampByte = (value, label) => {
   const n = Number(value)
@@ -34,29 +231,15 @@ const toByteArray = (value, label) => {
   )
 }
 
-const normalizeManufacturerDataEntry = (entry) => {
-  if (!entry || typeof entry !== 'object') {
-    throw new TypeError('manufacturerData entries must be objects')
+function dataPattern (entry, field) {
+  if (!entry || typeof entry !== 'object') throw new TypeError(field + ' entries must be objects')
+  const dataPrefix = toByteArray(entry.dataPrefix, field + '.dataPrefix')
+  const mask = toByteArray(entry.mask ?? entry.dataMask, field + '.mask')
+  if (dataPrefix && !dataPrefix.length) throw new TypeError(field + '.dataPrefix must be non-empty')
+  if (mask && (!dataPrefix || mask.length !== dataPrefix.length)) {
+    throw new TypeError(field + '.mask length must match dataPrefix length')
   }
-  const id = Number(entry.companyIdentifier)
-  if (!Number.isInteger(id) || id < 0 || id > 0xffff) {
-    throw new TypeError(
-      'manufacturerData.companyIdentifier must be an integer between 0 and 65535'
-    )
-  }
-  const normalized = { companyIdentifier: id }
-  const prefix = toByteArray(entry.dataPrefix, 'manufacturerData.dataPrefix')
-  if (prefix && prefix.length > 0) normalized.dataPrefix = prefix
-  const mask = toByteArray(entry.dataMask, 'manufacturerData.dataMask')
-  if (mask && mask.length > 0) {
-    if (prefix && mask.length !== prefix.length) {
-      throw new TypeError(
-        'manufacturerData.dataMask length must match dataPrefix length'
-      )
-    }
-    normalized.dataMask = mask
-  }
-  return normalized
+  return { dataPrefix, mask }
 }
 
 const normalizeDeviceFilter = (filter) => {
@@ -64,21 +247,31 @@ const normalizeDeviceFilter = (filter) => {
     throw new TypeError('BluetoothDeviceFilter must be an object')
   }
   const normalized = {}
-  if (Array.isArray(filter.services)) {
-    normalized.services = filter.services.slice()
+  if (filter.services !== undefined) {
+    if (!Array.isArray(filter.services) || !filter.services.length) throw new TypeError('services must be a non-empty array')
+    normalized.services = filter.services.map(BluetoothUUID.getService)
   }
-  if (typeof filter.name === 'string') normalized.name = filter.name
-  if (typeof filter.namePrefix === 'string') {
-    normalized.namePrefix = filter.namePrefix
+  for (const field of ['name', 'namePrefix']) {
+    if (filter[field] === undefined) continue
+    const value = filter[field]
+    if (typeof value !== 'string' || new TextEncoder().encode(value).length > 248) throw new TypeError('Invalid Bluetooth device name')
+    if (field === 'namePrefix' && !value.length) throw new TypeError('namePrefix must be non-empty')
+    normalized[field] = value
   }
-  if (
-    Array.isArray(filter.manufacturerData) &&
-    filter.manufacturerData.length > 0
-  ) {
-    normalized.manufacturerData = filter.manufacturerData.map(
-      normalizeManufacturerDataEntry
-    )
+  if (filter.manufacturerData !== undefined) {
+    if (!Array.isArray(filter.manufacturerData) || !filter.manufacturerData.length) throw new TypeError('manufacturerData must be a non-empty array')
+    normalized.manufacturerData = filter.manufacturerData.map(entry => {
+      const { dataPrefix, mask } = dataPattern(entry, 'manufacturerData')
+      const companyIdentifier = Number(entry.companyIdentifier)
+      if (!Number.isInteger(companyIdentifier) || companyIdentifier < 0 || companyIdentifier > 65535) throw new TypeError('Invalid company identifier')
+      return { companyIdentifier, dataPrefix, dataMask: mask }
+    })
   }
+  if (filter.serviceData !== undefined) {
+    if (!Array.isArray(filter.serviceData) || !filter.serviceData.length) throw new TypeError('serviceData must be a non-empty array')
+    normalized.serviceData = filter.serviceData.map(entry => ({ ...dataPattern(entry, 'serviceData'), service: BluetoothUUID.getService(entry.service) }))
+  }
+  if (!Object.keys(normalized).length) throw new TypeError('Device filter must include at least one condition')
   return normalized
 }
 
@@ -89,7 +282,19 @@ const normalizeRequestDeviceOptionsForIPC = (options) => {
     normalized.filters = options.filters.map(normalizeDeviceFilter)
   }
   if (Array.isArray(options.optionalServices)) {
-    normalized.optionalServices = options.optionalServices.slice()
+    normalized.optionalServices = options.optionalServices.map(BluetoothUUID.getService)
+  }
+  if (options.optionalManufacturerData !== undefined) {
+    if (!Array.isArray(options.optionalManufacturerData) || options.optionalManufacturerData.some(id => !Number.isInteger(id) || id < 0 || id > 65535)) {
+      throw new TypeError('optionalManufacturerData must contain 16-bit company identifiers')
+    }
+    normalized.optionalManufacturerData = options.optionalManufacturerData
+  }
+  if (options.exclusionFilters !== undefined) {
+    if (options.acceptAllDevices || !Array.isArray(options.exclusionFilters) || !options.exclusionFilters.length) {
+      throw new TypeError('exclusionFilters require filters and must be non-empty')
+    }
+    normalized.exclusionFilters = options.exclusionFilters.map(normalizeDeviceFilter)
   }
   if (options.servicesMatch != null) {
     const mode = String(options.servicesMatch).toLowerCase()
@@ -131,39 +336,51 @@ const decodeBase64ToArrayBuffer = (value) => {
   }
 }
 
-class BluetoothManufacturerDataMap extends Map {
-  constructor (entries) {
-    super()
-    if (entries && typeof entries[Symbol.iterator] === 'function') {
-      for (const [key, value] of entries) {
-        this.set(key, value)
-      }
-    }
-  }
+/** @template K */
+class BluetoothDataMap {
+  /** @type {Map<K, DataView>} */
+  #data
 
-  set (key, value) {
-    const companyId = Number(key)
-    if (!Number.isInteger(companyId)) {
-      throw new TypeError('manufacturerData keys must be integers')
-    }
-    if (!(value instanceof DataView)) {
-      throw new TypeError('manufacturerData values must be DataView instances')
-    }
-    return super.set(companyId, value)
-  }
+  /** @param {Iterable<[K, DataView]>} [entries] */
+  constructor (entries) { this.#data = new Map(entries) }
 
-  get (key) {
-    return super.get(Number(key))
-  }
+  get size () { return this.#data.size }
+  /** @param {K} key */
+  get (key) { return this.#data.get(key) }
+  /** @param {K} key */
+  has (key) { return this.#data.has(key) }
+  entries () { return this.#data.entries() }
+  keys () { return this.#data.keys() }
+  values () { return this.#data.values() }
+  [Symbol.iterator] () { return this.entries() }
 
-  has (key) {
-    return super.has(Number(key))
+  /**
+   * @param {(value: DataView, key: K, map: BluetoothDataMap<K>) => void} callback
+   * @param {unknown} [thisArg]
+   */
+  forEach (callback, thisArg) {
+    this.#data.forEach((value, key) => callback.call(thisArg, value, key, this))
   }
 }
 
+/**
+ * Manufacturer identifiers and their advertised byte values.
+ * @extends {BluetoothDataMap<number>}
+ */
+class BluetoothManufacturerDataMap extends BluetoothDataMap {
+  get (key) { return super.get(Number(key)) }
+  has (key) { return super.has(Number(key)) }
+}
+
+/**
+ * Service UUIDs and their advertised byte values.
+ * @extends {BluetoothDataMap<string>}
+ */
+class BluetoothServiceDataMap extends BluetoothDataMap {}
+
 const createManufacturerMap = (entries) => {
-  const map = new BluetoothManufacturerDataMap()
-  if (!Array.isArray(entries)) return map
+  const values = []
+  if (!Array.isArray(entries)) return new BluetoothManufacturerDataMap()
   for (const entry of entries) {
     const companyId = Number(entry?.companyId ?? entry?.companyIdentifier)
     if (!Number.isInteger(companyId)) continue
@@ -174,14 +391,14 @@ const createManufacturerMap = (entries) => {
     if (encoding !== 'base64') continue
     const buffer = decodeBase64ToArrayBuffer(entry?.data ?? '')
     if (!buffer) continue
-    map.set(companyId, new DataView(buffer))
+    values.push([companyId, new DataView(buffer)])
   }
-  return map
+  return new BluetoothManufacturerDataMap(values)
 }
 
 const updateDeviceMetadataFromDetail = (device, detail) => {
   if (!device || !detail) return
-  if (typeof detail.name === 'string' && detail.name.length) {
+  if (typeof detail.name === 'string') {
     try {
       device.name = detail.name
     } catch {}
@@ -200,7 +417,142 @@ const updateDeviceMetadataFromDetail = (device, detail) => {
   }
 }
 
-class BluetoothRemoteGATTCharacteristic extends EventTarget {
+function invalidateDevice (device) {
+  const server = device.gatt
+  server.connected = false
+  server._generation++
+  discovery.delete(server)
+  for (const service of server._services.values()) setEventParent(service, null)
+  server._services.clear()
+  for (const [key, ch] of characteristics) {
+    if (ch.service.device === device) characteristics.delete(key)
+  }
+}
+
+function assertCurrent (attribute) {
+  const characteristic = attribute.characteristic ?? attribute
+  const service = characteristic.service ?? characteristic
+  if (invalidAttributes.has(attribute) || invalidAttributes.has(characteristic) || invalidAttributes.has(service) ||
+      service._generation !== service.device.gatt._generation) {
+    throw new DOMException('Bluetooth attribute is no longer available', 'InvalidStateError')
+  }
+}
+
+function serviceFor (server, uuid, id = uuid, primary = true) {
+  if (!server._services.has(id)) {
+    const service = new BluetoothRemoteGATTService(server, uuid, primary)
+    setEventParent(service, server.device)
+    instanceIds.set(service, id)
+    server._services.set(id, service)
+  }
+  return server._services.get(id)
+}
+
+function characteristicParams (ch) {
+  return {
+    deviceId: ch.service.device.id,
+    service: ch.service.uuid,
+    serviceInstanceId: instanceIds.get(ch.service),
+    characteristic: ch.uuid,
+    characteristicInstanceId: instanceIds.get(ch)
+  }
+}
+
+function bufferView (value) {
+  if (!ArrayBuffer.isView(value) && !(value instanceof ArrayBuffer)) {
+    throw new TypeError('value must be a BufferSource')
+  }
+  return ArrayBuffer.isView(value)
+    ? new Uint8Array(value.buffer, value.byteOffset, value.byteLength)
+    : new Uint8Array(value)
+}
+
+function valueBytes (value) {
+  const view = bufferView(value)
+  if (view.byteLength > 512) {
+    throw new DOMException('Bluetooth values are limited to 512 bytes', 'InvalidModificationError')
+  }
+  return view.slice()
+}
+
+async function writeCharacteristic (ch, value, withoutResponse) {
+  checkBluetoothPolicy()
+  assertCurrent(ch)
+  const res = await ipc.write('bluetooth.characteristic.writeValue', {
+    ...characteristicParams(ch),
+    writeWithoutResponse: withoutResponse,
+    document: await bluetoothDocument()
+  }, valueBytes(value))
+  if (res?.err) throw maybeMakeError(res.err, writeCharacteristic)
+}
+
+async function attributeList (route, params, service) {
+  assertCurrent(service)
+  const res = await requestBluetooth(route, params)
+  assertCurrent(service)
+  if (res?.err?.name === 'NotFoundError') return []
+  if (res?.err) throw maybeMakeError(res.err, attributeList)
+  return res.data ?? []
+}
+
+/** A GATT descriptor belonging to a single characteristic instance. */
+class BluetoothRemoteGATTDescriptor {
+  /** @type {DataView|null} */
+  #value = null
+  #characteristic
+  #uuid
+
+  /**
+   * @param {BluetoothRemoteGATTCharacteristic} characteristic
+   * @param {string} uuid
+   */
+  constructor (characteristic, uuid) {
+    this.#characteristic = characteristic
+    this.#uuid = uuid
+  }
+
+  get characteristic () { return this.#characteristic }
+  get uuid () { return this.#uuid }
+  get value () { return this.#value }
+
+  #params () {
+    return { ...characteristicParams(this.characteristic), descriptor: this.uuid, descriptorInstanceId: instanceIds.get(this) }
+  }
+
+  /**
+   * Read the current descriptor value.
+   * @returns {Promise<DataView>}
+   */
+  async readValue () {
+    assertCurrent(this)
+    const res = await requestBluetooth('bluetooth.descriptor.readValue', this.#params(), { responseType: 'arraybuffer' })
+    if (res?.err) throw maybeMakeError(res.err, this.readValue)
+    assertCurrent(this)
+    const bytes = res.data
+    this.#value = ArrayBuffer.isView(bytes) ? new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength) : new DataView(bytes ?? new ArrayBuffer(0))
+    return this.value
+  }
+
+  /**
+   * Write a descriptor and retain its acknowledged value.
+   * @param {BufferSource} value
+   * @returns {Promise<void>}
+   */
+  async writeValue (value) {
+    assertCurrent(this)
+    checkBluetoothPolicy()
+    const bytes = valueBytes(value)
+    const res = await ipc.write('bluetooth.descriptor.writeValue', { ...this.#params(), document: await bluetoothDocument() }, bytes)
+    if (res?.err) throw maybeMakeError(res.err, this.writeValue)
+    assertCurrent(this)
+    this.#value = new DataView(bytes.buffer)
+  }
+}
+
+/**
+ * A remote characteristic. Notifications update its value and dispatch characteristicvaluechanged.
+ */
+class BluetoothRemoteGATTCharacteristic extends CharacteristicEventTarget {
   constructor (service, uuid) {
     super()
     this.service = service
@@ -218,14 +570,48 @@ class BluetoothRemoteGATTCharacteristic extends EventTarget {
     })
   }
 
+  /** Most recently read or notified value. @returns {DataView|null} */
+  get value () { return characteristicValues.get(this) ?? null }
+
+  /**
+   * Discover matching descriptors on this characteristic.
+   * @param {BluetoothUUIDValue} [uuid]
+   * @returns {Promise<BluetoothRemoteGATTDescriptor[]>}
+   */
+  async getDescriptors (uuid) {
+    const descriptor = uuid === undefined ? '' : BluetoothUUID.getDescriptor(uuid)
+    const items = await attributeList('bluetooth.characteristic.getDescriptors', { ...characteristicParams(this), descriptor }, this)
+    if (!descriptors.has(this)) descriptors.set(this, new Map())
+    const cache = descriptors.get(this)
+    const list = items.map(({ id, uuid }) => {
+      if (!cache.has(id)) {
+        const descriptor = new BluetoothRemoteGATTDescriptor(this, uuid)
+        instanceIds.set(descriptor, id)
+        cache.set(id, descriptor)
+      }
+      return cache.get(id)
+    })
+    return requireAttributes(recordDiscovery(this.service.device.gatt, this, 'getDescriptors', descriptor, list))
+  }
+
+  /**
+   * Discover the first descriptor of the given type.
+   * @param {BluetoothUUIDValue} uuid
+   * @returns {Promise<BluetoothRemoteGATTDescriptor>}
+   */
+  async getDescriptor (uuid) {
+    return (await this.getDescriptors(BluetoothUUID.getDescriptor(uuid)))[0]
+  }
+
+  /**
+   * Read the current characteristic value.
+   * @returns {Promise<DataView>}
+   */
   async readValue () {
-    const res = await ipc.request(
+    assertCurrent(this)
+    const res = await requestBluetooth(
       'bluetooth.characteristic.readValue',
-      {
-        deviceId: this.service?.device?.id,
-        service: this.service?.uuid,
-        characteristic: this.uuid
-      },
+      characteristicParams(this),
       { responseType: 'arraybuffer' }
     )
     if (res?.err) {
@@ -234,67 +620,50 @@ class BluetoothRemoteGATTCharacteristic extends EventTarget {
         BluetoothRemoteGATTCharacteristic.prototype.readValue
       )
     }
-    // Expect ArrayBuffer or { data } with buffer; normalize to DataView per spec
-    const buf =
-      res?.data instanceof Uint8Array
-        ? res.data.buffer
-        : res?.data?.buffer || res?.data
-    const dv = new DataView(buf || new ArrayBuffer(0))
-    try {
-      this.value = dv
-    } catch {}
+    assertCurrent(this)
+    const data = res?.data
+    const dv = ArrayBuffer.isView(data)
+      ? new DataView(data.buffer, data.byteOffset, data.byteLength)
+      : new DataView(data || new ArrayBuffer(0))
+    characteristicValues.set(this, dv)
+    this.dispatchEvent(new Event('characteristicvaluechanged', { bubbles: true }))
     return dv
   }
 
+  /**
+   * Write a characteristic value.
+   * @param {BufferSource} value
+   * @returns {Promise<void>}
+   */
   async writeValue (value) {
-    const res = await ipc.request(
-      'bluetooth.characteristic.writeValue',
-      {
-        deviceId: this.service?.device?.id,
-        service: this.service?.uuid,
-        characteristic: this.uuid
-      },
-      value
-    )
-    if (res?.err) {
-      throw maybeMakeError(
-        res.err,
-        BluetoothRemoteGATTCharacteristic.prototype.writeValue
-      )
-    }
+    return this.writeValueWithResponse(value)
   }
 
+  /**
+   * @param {BufferSource} value
+   * @returns {Promise<void>}
+   */
   async writeValueWithResponse (value) {
-    return this.writeValue(value)
+    return writeCharacteristic(this, value, false)
   }
 
+  /**
+   * @param {BufferSource} value
+   * @returns {Promise<void>}
+   */
   async writeValueWithoutResponse (value) {
-    const res = await ipc.request(
-      'bluetooth.characteristic.writeValue',
-      {
-        deviceId: this.service?.device?.id,
-        service: this.service?.uuid,
-        characteristic: this.uuid,
-        writeWithoutResponse: true
-      },
-      value
-    )
-    if (res?.err) {
-      throw maybeMakeError(
-        res.err,
-        BluetoothRemoteGATTCharacteristic.prototype.writeValueWithoutResponse
-      )
-    }
+    return writeCharacteristic(this, value, true)
   }
 
+  /**
+   * Subscribe to characteristic updates.
+   * @returns {Promise<BluetoothRemoteGATTCharacteristic>}
+   */
   async startNotifications () {
-    const res = await ipc.request(
+    assertCurrent(this)
+    const res = await requestBluetooth(
       'bluetooth.characteristic.startNotifications',
-      {
-        deviceId: this.service?.device?.id,
-        service: this.service?.uuid,
-        characteristic: this.uuid
-      }
+      characteristicParams(this)
     )
     if (res?.err) {
       throw maybeMakeError(
@@ -305,14 +674,15 @@ class BluetoothRemoteGATTCharacteristic extends EventTarget {
     return this
   }
 
+  /**
+   * Unsubscribe from characteristic updates.
+   * @returns {Promise<BluetoothRemoteGATTCharacteristic>}
+   */
   async stopNotifications () {
-    const res = await ipc.request(
+    assertCurrent(this)
+    const res = await requestBluetooth(
       'bluetooth.characteristic.stopNotifications',
-      {
-        deviceId: this.service?.device?.id,
-        service: this.service?.uuid,
-        characteristic: this.uuid
-      }
+      characteristicParams(this)
     )
     if (res?.err) {
       throw maybeMakeError(
@@ -324,53 +694,72 @@ class BluetoothRemoteGATTCharacteristic extends EventTarget {
   }
 }
 
-class BluetoothRemoteGATTService extends EventTarget {
+/**
+ * A primary GATT service on a connected device.
+ */
+class BluetoothRemoteGATTService extends ServiceEventTarget {
   constructor (server, uuid, primary = true) {
     super()
     this.device = server.device
     this.uuid = String(uuid).toLowerCase()
     this.isPrimary = !!primary
+    this._generation = server._generation
+    observeServiceEvents(this)
   }
 
+  /**
+   * Discover the services directly included by this service.
+   * @param {BluetoothUUIDValue} [uuid]
+   * @returns {Promise<BluetoothRemoteGATTService[]>}
+   */
+  async getIncludedServices (uuid) {
+    const includedService = uuid === undefined ? '' : BluetoothUUID.getService(uuid)
+    const items = await attributeList('bluetooth.service.getIncludedServices', {
+      deviceId: this.device.id, service: this.uuid, serviceInstanceId: instanceIds.get(this), includedService
+    }, this)
+    const list = items.map(item => serviceFor(this.device.gatt, item.uuid, item.id, item.primary))
+    return requireAttributes(recordDiscovery(this.device.gatt, this, 'getIncludedServices', includedService, list))
+  }
+
+  /**
+   * Discover the first directly included service of the given type.
+   * @param {BluetoothUUIDValue} uuid
+   * @returns {Promise<BluetoothRemoteGATTService>}
+   */
+  async getIncludedService (uuid) {
+    return (await this.getIncludedServices(BluetoothUUID.getService(uuid)))[0]
+  }
+
+  /**
+   * Look up a characteristic.
+   * @param {BluetoothUUIDValue} uuid
+   * @returns {Promise<BluetoothRemoteGATTCharacteristic>}
+   */
   async getCharacteristic (uuid) {
-    const res = await ipc.request('bluetooth.service.getCharacteristic', {
-      deviceId: this.device?.id,
-      service: this.uuid,
-      characteristic: uuid
-    })
-    if (res?.err) {
-      throw maybeMakeError(
-        res.err,
-        BluetoothRemoteGATTService.prototype.getCharacteristic
-      )
-    }
-    const ch = new BluetoothRemoteGATTCharacteristic(this, uuid)
-    const pb = res?.data?.propertiesByCharacteristic
-    if (pb && pb[uuid]) {
-      try {
-        ch.properties = Object.freeze({
-          broadcast: !!pb[uuid].broadcast,
-          read: !!pb[uuid].read,
-          writeWithoutResponse: !!pb[uuid].writeWithoutResponse,
-          write: !!pb[uuid].write,
-          notify: !!pb[uuid].notify,
-          indicate: !!pb[uuid].indicate,
-          authenticatedSignedWrites: !!pb[uuid].authenticatedSignedWrites,
-          reliableWrite: !!pb[uuid].reliableWrite,
-          writableAuxiliaries: !!pb[uuid].writableAuxiliaries
-        })
-      } catch {}
-    }
-    return ch
+    uuid = BluetoothUUID.getCharacteristic(uuid)
+    const [characteristic] = await this.getCharacteristics(uuid)
+    if (!characteristic) throw new DOMException('Characteristic not found', 'NotFoundError')
+    return characteristic
   }
 
+  /**
+   * List matching characteristics.
+   * @param {BluetoothUUIDValue} [uuid]
+   * @returns {Promise<BluetoothRemoteGATTCharacteristic[]>}
+   */
   async getCharacteristics (uuid) {
-    const res = await ipc.request('bluetooth.service.getCharacteristics', {
+    assertCurrent(this)
+    if (uuid !== undefined) uuid = BluetoothUUID.getCharacteristic(uuid)
+    const res = await requestBluetooth('bluetooth.service.getCharacteristics', {
       deviceId: this.device?.id,
       service: this.uuid,
+      serviceInstanceId: instanceIds.get(this),
       characteristic: uuid ?? ''
     })
     if (res?.err) {
+      if (res.err.name === 'NotFoundError' && !invalidAttributes.has(this) && this._generation === this.device.gatt._generation) {
+        recordDiscovery(this.device.gatt, this, 'getCharacteristics', uuid, [])
+      }
       throw maybeMakeError(
         res.err,
         BluetoothRemoteGATTService.prototype.getCharacteristics
@@ -378,12 +767,19 @@ class BluetoothRemoteGATTService extends EventTarget {
     }
     const list = Array.isArray(res?.data?.characteristics)
       ? res.data.characteristics
-      : uuid
-        ? [uuid]
-        : []
+      : []
     const pb = res?.data?.propertiesByCharacteristic || {}
-    return list.map((id) => {
-      const ch = new BluetoothRemoteGATTCharacteristic(this, id)
+    assertCurrent(this)
+    const found = list.map((uuid, index) => {
+      const id = res.data.instanceIds?.[index] ?? uuid
+      const key = keyFor(this.device.id, instanceIds.get(this), id)
+      let ch = characteristics.get(key)
+      if (!ch) {
+        ch = new BluetoothRemoteGATTCharacteristic(this, uuid)
+        setEventParent(ch, this)
+        instanceIds.set(ch, id)
+        characteristics.set(key, ch)
+      }
       if (pb && pb[id]) {
         try {
           ch.properties = Object.freeze({
@@ -401,69 +797,145 @@ class BluetoothRemoteGATTService extends EventTarget {
       }
       return ch
     })
+    return requireAttributes(recordDiscovery(this.device.gatt, this, 'getCharacteristics', uuid, found))
   }
 }
 
+/**
+ * The GATT connection for a granted device.
+ */
 class BluetoothRemoteGATTServer extends EventTarget {
   constructor (device) {
     super()
     this.device = device
     this.connected = false
+    this._generation = 0
+    this._services = new Map()
   }
 
+  /**
+   * Connect to the remote GATT server.
+   * @returns {Promise<BluetoothRemoteGATTServer>}
+   */
   async connect () {
-    const res = await ipc.request('bluetooth.gatt.connect', {
+    const generation = this._generation
+    const res = await requestBluetooth('bluetooth.gatt.connect', {
       deviceId: this.device?.id
     })
     if (res?.err) {
       throw maybeMakeError(res.err, BluetoothRemoteGATTServer.prototype.connect)
     }
+    if (this._generation !== generation) throw new DOMException('Bluetooth device disconnected', 'NetworkError')
     this.connected = true
     return this
   }
 
+  /**
+   * Release this document’s connection.
+   * @returns {void}
+   */
   disconnect () {
-    ipc
-      .request('bluetooth.gatt.disconnect', { deviceId: this.device?.id })
+    requestBluetooth('bluetooth.gatt.disconnect', { deviceId: this.device?.id })
       .catch(() => {})
-    this.connected = false
+    invalidateDevice(this.device)
   }
 
+  /**
+   * Look up a granted primary service.
+   * @param {BluetoothUUIDValue} uuid
+   * @returns {Promise<BluetoothRemoteGATTService>}
+   */
   async getPrimaryService (uuid) {
-    const res = await ipc.request('bluetooth.gatt.getPrimaryService', {
-      deviceId: this.device?.id,
-      service: uuid
-    })
-    if (res?.err) {
-      throw maybeMakeError(
-        res.err,
-        BluetoothRemoteGATTServer.prototype.getPrimaryService
-      )
-    }
-    return new BluetoothRemoteGATTService(this, uuid, true)
+    return (await this.getPrimaryServices(BluetoothUUID.getService(uuid)))[0]
   }
 
+  /**
+   * List granted primary services.
+   * @param {BluetoothUUIDValue} [uuid]
+   * @returns {Promise<BluetoothRemoteGATTService[]>}
+   */
   async getPrimaryServices (uuid) {
-    const res = await ipc.request('bluetooth.gatt.getPrimaryServices', {
+    const generation = this._generation
+    if (uuid !== undefined) uuid = BluetoothUUID.getService(uuid)
+    const res = await requestBluetooth('bluetooth.gatt.getPrimaryServices', {
       deviceId: this.device?.id,
       service: uuid ?? ''
     })
     if (res?.err) {
+      if (res.err.name === 'NotFoundError' && this._generation === generation) {
+        recordDiscovery(this, this, 'getPrimaryServices', uuid, [])
+      }
       throw maybeMakeError(
         res.err,
         BluetoothRemoteGATTServer.prototype.getPrimaryServices
       )
     }
+    if (this._generation !== generation) throw new DOMException('Bluetooth device disconnected', 'NetworkError')
     const services = Array.isArray(res?.data?.services)
       ? res.data.services
-      : uuid
-        ? [uuid]
-        : []
-    return services.map((s) => new BluetoothRemoteGATTService(this, s, true))
+      : []
+    const found = services.map((uuid, index) => serviceFor(this, uuid, res.data.instanceIds?.[index]))
+    return requireAttributes(recordDiscovery(this, this, 'getPrimaryServices', uuid, found))
   }
 }
 
-class BluetoothDevice extends EventTarget {
+/**
+ * @typedef {{ signal?: AbortSignal }} WatchAdvertisementsOptions
+ * @typedef {{ device: BluetoothDevice, uuids?: BluetoothUUIDValue[], name?: string, appearance?: number, txPower?: number, rssi?: number, manufacturerData?: Iterable<[number, BufferSource]>, serviceData?: Iterable<[BluetoothUUIDValue, BufferSource]> } & EventInit} BluetoothAdvertisingEventInit
+ */
+
+/** An advertisement received from a granted device. */
+class BluetoothAdvertisingEvent extends Event {
+  /**
+   * @param {string} type
+   * @param {BluetoothAdvertisingEventInit} init
+   */
+  constructor (type, init) {
+    super(type, init)
+    if (!(init?.device instanceof BluetoothDevice)) throw new TypeError('A BluetoothDevice is required')
+    const copyEntries = (entries, normalize) => Array.from(entries ?? [], ([key, value]) => [
+      normalize(key), new DataView(bufferView(value).slice().buffer)
+    ])
+    this.#init = {
+      device: init.device,
+      uuids: Object.freeze(Array.from(init.uuids ?? [], BluetoothUUID.getService)),
+      name: init.name ?? null,
+      appearance: init.appearance ?? null,
+      txPower: init.txPower ?? null,
+      rssi: init.rssi ?? null,
+      manufacturerData: new BluetoothManufacturerDataMap(copyEntries(init.manufacturerData, company => Number(company) & 0xffff)),
+      serviceData: new BluetoothServiceDataMap(copyEntries(init.serviceData, BluetoothUUID.getService))
+    }
+  }
+
+  #init
+  get device () { return this.#init.device }
+  get uuids () { return this.#init.uuids }
+  /** @returns {string|null} */
+  get name () { return this.#init.name }
+  /** @returns {number|null} */
+  get appearance () { return this.#init.appearance }
+  /** @returns {number|null} */
+  get txPower () { return this.#init.txPower }
+  /** @returns {number|null} */
+  get rssi () { return this.#init.rssi }
+  get manufacturerData () { return this.#init.manufacturerData }
+  get serviceData () { return this.#init.serviceData }
+}
+
+function endWatch (device, notify = true) {
+  const state = watches.get(device)
+  if (!state) return
+  watches.delete(device)
+  for (const signal of state.signals) signal.removeEventListener('abort', state.abort)
+  state.reject?.(new DOMException('Advertisement watch aborted', 'AbortError'))
+  if (notify) requestBluetooth('bluetooth.device.unwatchAdvertisements', { deviceId: device.id }).catch(() => {})
+}
+
+/**
+ * A device granted to this application. A lost connection dispatches gattserverdisconnected.
+ */
+class BluetoothDevice extends DeviceEventTarget {
   /**
    * @param {object} [options]
    * @param {string} [options.id]
@@ -475,6 +947,7 @@ class BluetoothDevice extends EventTarget {
     super()
     this.id = String(id)
     this.name = name || null
+    observeServiceEvents(this)
     this.gatt = new BluetoothRemoteGATTServer(this)
     this.gattServer = this.gatt // Web Bluetooth compatibility alias
     this.uuids = Array.isArray(services)
@@ -483,31 +956,203 @@ class BluetoothDevice extends EventTarget {
     this.manufacturerData = createManufacturerMap(manufacturerData)
   }
 
-  async watchAdvertisements () {
-    const res = await ipc.request('bluetooth.device.watchAdvertisements', {
-      deviceId: this.id
-    })
-    if (res?.err) {
-      throw maybeMakeError(
-        res.err,
-        BluetoothDevice.prototype.watchAdvertisements
-      )
+  /** Whether the runtime is watching this device's advertisements. @returns {boolean} */
+  get watchingAdvertisements () { return watches.get(this)?.active === true }
+
+  /**
+   * Receive advertisements from this device until aborted or forgotten.
+   * @param {WatchAdvertisementsOptions} [options]
+   * @returns {Promise<void>}
+   */
+  async watchAdvertisements ({ signal } = {}) {
+    if (signal !== undefined && !(signal instanceof AbortSignal)) throw new TypeError('Expected an AbortSignal')
+    if (signal?.aborted) {
+      endWatch(this)
+      throw new DOMException('Advertisement watch aborted', 'AbortError')
     }
-    return this
+    let state = watches.get(this)
+    const starting = !state
+    if (starting) {
+      state = { signals: new Set(), active: false, abort: () => endWatch(this) }
+      watches.set(this, state)
+    }
+    if (signal && !state.signals.has(signal)) {
+      state.signals.add(signal)
+      signal.addEventListener('abort', state.abort, { once: true })
+    }
+    if (state.active) return
+    if (!starting) throw new DOMException('Advertisement watch is starting', 'InvalidStateError')
+    try {
+      const result = await Promise.race([
+        requestBluetooth('bluetooth.device.watchAdvertisements', { deviceId: this.id }),
+        new Promise((resolve, reject) => { state.reject = reject })
+      ])
+      if (result.err) throw maybeMakeError(result.err, this.watchAdvertisements)
+      if (watches.get(this) !== state) throw new DOMException('Advertisement watch aborted', 'AbortError')
+      state.reject = null
+      state.active = true
+    } catch (err) {
+      if (watches.get(this) === state) endWatch(this, false)
+      throw err
+    }
   }
 
+  /**
+   * Revoke this device grant.
+   * @returns {Promise<void>}
+   */
   async forget () {
-    const res = await ipc.request('bluetooth.device.forget', {
+    const res = await requestBluetooth('bluetooth.device.forget', {
       deviceId: this.id
     })
-    if (res?.err) {
-      throw maybeMakeError(res.err, BluetoothDevice.prototype.forget)
-    }
-    return this
+    if (res?.err) throw maybeMakeError(res.err, BluetoothDevice.prototype.forget)
+    invalidateDevice(this)
+    endWatch(this, false)
+    devices.delete(this.id)
+    setEventParent(this, null)
+    grantsChanged()
   }
 }
 
-class Bluetooth extends EventTarget {
+function observeChanges (read) {
+  let active = true
+  let timer
+  const sample = async () => {
+    try {
+      await read(() => active)
+    } catch {
+      // Retry a failed sample after the normal interval.
+    } finally {
+      if (active) timer = setTimeout(sample, 1000)
+    }
+  }
+  sample()
+  return () => {
+    active = false
+    clearTimeout(timer)
+  }
+}
+
+let grantChannel
+
+const availabilityListeners = new Set()
+let availabilitySequence = 0
+let stopAvailability
+
+function startAvailability () {
+  const observer = String(++availabilitySequence)
+  let token
+  let closed = false
+  let previous
+  let signals = 0
+  const update = (available, transition) => {
+    const changed = previous !== available && (previous !== undefined || transition)
+    previous = available
+    if (changed) for (const listener of availabilityListeners) listener(available)
+  }
+  const receive = ({ detail }) => {
+    if (detail?.observer !== observer || typeof detail.available !== 'boolean' || !allowsBluetooth()) return
+    ++signals
+    update(detail.available, true)
+  }
+  const unsubscribe = () => {
+    if (token) ipc.request('bluetooth.unobserveAvailability', { document: token, observer }).catch(() => {})
+  }
+  globalThis.addEventListener('bluetooth.availability', receive)
+  const stopSampling = observeChanges(async active => {
+    if (!allowsBluetooth()) return update(false, false)
+    const document = await bluetoothDocument()
+    if (!active()) return
+    if (token !== document) {
+      token = document
+      const registration = await ipc.request('bluetooth.observeAvailability', { document, observer })
+      if (closed) return unsubscribe()
+      if (registration.data?.notifications) {
+        const version = signals
+        const result = await ipc.request('bluetooth.getAvailability', { document })
+        if (!active() || result.err) return
+        if (signals === version) update(!!result.data.available, false)
+        stopSampling()
+        return
+      }
+    }
+    const result = await ipc.request('bluetooth.getAvailability', { document })
+    if (active() && !result.err) update(!!result.data.available, false)
+  })
+  return () => {
+    closed = true
+    stopSampling()
+    globalThis.removeEventListener('bluetooth.availability', receive)
+    unsubscribe()
+  }
+}
+
+function observeAvailability (listener) {
+  availabilityListeners.add(listener)
+  stopAvailability ??= startAvailability()
+  return () => {
+    availabilityListeners.delete(listener)
+    if (!availabilityListeners.size) {
+      stopAvailability()
+      stopAvailability = null
+    }
+  }
+}
+
+function grantsChanged () {
+  globalThis.dispatchEvent(new Event('bluetooth.grantschanged'))
+  grantChannel?.postMessage(null)
+}
+
+/** @typedef {{ name: 'bluetooth', deviceId?: string, filters?: BluetoothDeviceFilter[], optionalServices?: BluetoothUUIDValue[], optionalManufacturerData?: number[], acceptAllDevices?: boolean }} BluetoothPermissionDescriptor */
+
+/** Capture a permission descriptor and read its current matching grants on demand.
+ * @param {BluetoothPermissionDescriptor} descriptor
+ */
+function bluetoothPermissionReader (descriptor) {
+  const options = {}
+  if (descriptor.deviceId !== undefined) options.deviceId = String(descriptor.deviceId)
+  if (descriptor.filters !== undefined) {
+    if (!descriptor.filters?.[Symbol.iterator]) throw new TypeError('filters must be a sequence')
+    options.filters = Array.from(descriptor.filters, normalizeDeviceFilter)
+  }
+  const params = { options: JSON.stringify(options) }
+  return async () => {
+    const bluetooth = globalThis.navigator?.bluetooth
+    if (!bluetooth || !allowsBluetooth()) return { state: 'denied', devices: [] }
+    const res = await requestBluetooth('bluetooth.queryPermission', params)
+    if (res.err) throw maybeMakeError(res.err, bluetoothPermissionReader)
+    const list = res.data.devices.map(detail => deviceFor(detail, bluetooth))
+    return { state: res.data.state ?? (list.length ? 'granted' : 'prompt'), devices: list }
+  }
+}
+
+/**
+ * The Web Bluetooth interface for the current application document.
+ */
+class Bluetooth extends DeviceEventTarget {
+  constructor () {
+    super()
+    observeServiceEvents(this)
+    onObservation(this, 'availabilitychanged', () => observeAvailability(available => {
+      this.dispatchEvent(new ValueEvent('availabilitychanged', { value: available }))
+    }))
+  }
+
+  /** The device that caused this navigation, when supported by the navigation source.
+   * @returns {BluetoothDevice|null}
+   */
+  get referringDevice () { return null }
+
+  /** @type {((event: ValueEvent) => void)|null} */
+  get onavailabilitychanged () { return getHandler(this, 'availabilitychanged') }
+  set onavailabilitychanged (value) { setHandler(this, 'availabilitychanged', value) }
+
+  /**
+   * Open the native device chooser.
+   * @param {BluetoothRequestOptions} [options]
+   * @returns {Promise<BluetoothDevice>}
+   */
   async requestDevice (options = {}) {
     // Spec validation (https://bluetoothcg.github.io/web-bluetooth/#dom-bluetooth-requestdevice)
     if (options == null || typeof options !== 'object') {
@@ -518,7 +1163,7 @@ class Bluetooth extends EventTarget {
 
     const { filters, optionalServices, acceptAllDevices } = options
 
-    if (acceptAllDevices && Array.isArray(filters) && filters.length > 0) {
+    if (acceptAllDevices && filters !== undefined) {
       throw new TypeError(
         'Failed to execute "requestDevice" on "Bluetooth": filters may not be used with acceptAllDevices'
       )
@@ -530,90 +1175,117 @@ class Bluetooth extends EventTarget {
           'Failed to execute "requestDevice" on "Bluetooth": either filters must be non-empty or acceptAllDevices must be true'
         )
       }
-
-      for (const f of filters) {
-        if (typeof f !== 'object' || f == null) {
-          throw new TypeError('BluetoothDeviceFilter must be an object')
-        }
-        const hasServices = Array.isArray(f.services) && f.services.length > 0
-        const hasName = typeof f.name === 'string' && f.name.length > 0
-        const hasNamePrefix =
-          typeof f.namePrefix === 'string' && f.namePrefix.length > 0
-        const hasManufacturerData =
-          Array.isArray(f.manufacturerData) && f.manufacturerData.length > 0
-        if (
-          !hasServices &&
-          !hasName &&
-          !hasNamePrefix &&
-          !hasManufacturerData
-        ) {
-          throw new TypeError(
-            'BluetoothDeviceFilter must include at least one of services, name, namePrefix, or manufacturerData'
-          )
-        }
-      }
     }
-
-    if (Array.isArray(optionalServices)) {
-      for (const s of optionalServices) {
-        if (typeof s !== 'string' && typeof s !== 'number') {
-          throw new TypeError(
-            'optionalServices entries must be UUID strings or numbers'
-          )
-        }
-      }
-    }
+    if (optionalServices !== undefined && !Array.isArray(optionalServices)) throw new TypeError('optionalServices must be an array')
 
     const normalizedOptions = normalizeRequestDeviceOptionsForIPC(options)
-    const res = await ipc.request('bluetooth.requestDevice', {
+    checkActivation()
+    const res = await requestBluetooth('bluetooth.requestDevice', {
       options: JSON.stringify(normalizedOptions)
     })
     if (res?.err) {
       throw maybeMakeError(res.err, Bluetooth.prototype.requestDevice)
     }
-    return new BluetoothDevice(res?.data?.device)
+    const device = deviceFor(res.data.device, this)
+    grantsChanged()
+    return device
   }
 
+  /**
+   * List devices granted to this application.
+   * @returns {Promise<BluetoothDevice[]>}
+   */
   async getDevices () {
-    const res = await ipc.request('bluetooth.getDevices', {})
+    const res = await requestBluetooth('bluetooth.getDevices', {})
     if (res?.err) throw maybeMakeError(res.err, Bluetooth.prototype.getDevices)
     const list = Array.isArray(res?.data?.devices) ? res.data.devices : []
-    const registry =
-      this && this._deviceRegistry instanceof Map ? this._deviceRegistry : null
-    const devices = []
-    for (const detail of list) {
-      if (!detail || typeof detail !== 'object') continue
-      const id = detail.id != null ? String(detail.id) : ''
-      if (!id) continue
-      let device = registry?.get(id)
-      if (!device) {
-        device = new BluetoothDevice(detail)
-        if (registry) {
-          try {
-            registry.set(id, device)
-          } catch {}
-        }
-      } else {
-        updateDeviceMetadataFromDetail(device, detail)
-      }
-      devices.push(device)
-    }
-    return devices
+    return list.map(detail => deviceFor(detail, this))
   }
 
+  /**
+   * Query the Bluetooth adapter.
+   * @returns {Promise<boolean>}
+   */
   async getAvailability () {
-    // Allow flipping to true when a backend lands per platform
-    const res = await ipc.request('bluetooth.getAvailability')
+    if (!allowsBluetooth()) return false
+    const res = await requestBluetooth('bluetooth.getAvailability')
     if (res?.err) return false
     return !!res?.data?.available
   }
+}
+
+function installInheritedFrames () {
+  const installed = new WeakSet()
+  const install = element => {
+    if (element?.localName !== 'iframe' || !element.isConnected) return
+    const doc = element.contentDocument
+    if (!doc?.documentElement || installed.has(doc) || !['about:blank', 'about:srcdoc'].includes(doc.URL.split(/[?#]/)[0])) return
+    if (element.hasAttribute('sandbox') &&
+        (!element.sandbox.contains('allow-scripts') || !element.sandbox.contains('allow-same-origin'))) return
+    if (doc.URL === 'about:blank' && (element.hasAttribute('srcdoc') ||
+        (element.getAttribute('src') && element.src !== 'about:blank'))) return
+    const script = doc.createElement('script')
+    script.type = 'module'
+    script.src = import.meta.url
+    installed.add(doc)
+    doc.documentElement.appendChild(script)
+  }
+  const loaded = event => install(event.target)
+  const observer = new MutationObserver(records => {
+    for (const record of records) {
+      for (const node of record.addedNodes) {
+        if (node.nodeType !== 1) continue
+        install(node)
+        if (node.childElementCount) {
+          for (const element of node.querySelectorAll('iframe')) install(element)
+        }
+      }
+    }
+  })
+  document.addEventListener('load', loaded, true)
+  observer.observe(document, { subtree: true, childList: true })
+  for (const element of document.querySelectorAll('iframe')) install(element)
+  globalThis.addEventListener('pagehide', event => {
+    if (event.persisted) return
+    document.removeEventListener('load', loaded, true)
+    observer.disconnect()
+  })
 }
 
 function installNavigatorBluetooth () {
   // If the engine already supports Web Bluetooth, don’t override it.
   if (globalThis?.navigator && 'bluetooth' in globalThis.navigator) return
 
+  if (!globalThis.document || !bluetoothDocumentOwner()) return
+  installBluetoothFrameOwner()
+  installInheritedFrames()
+  globalThis.addEventListener('bluetooth.documentclosed', () => {
+    if (stopAvailability) {
+      stopAvailability()
+      stopAvailability = startAvailability()
+    }
+    for (const device of devices.values()) {
+      endWatch(device, false)
+      if (!device.gatt.connected) continue
+      invalidateDevice(device)
+      device.dispatchEvent(new Event('gattserverdisconnected', { bubbles: true }))
+    }
+    globalThis.dispatchEvent(new Event('bluetooth.grantschanged'))
+  })
+  if (!globalThis.BluetoothUUID) Object.defineProperty(globalThis, 'BluetoothUUID', { value: BluetoothUUID })
+  if (!navigator.userActivation) {
+    for (const event of ['click', 'keydown']) {
+      document.addEventListener(event, e => {
+        if (e.isTrusted && e.key !== 'Escape') lastActivation = performance.now()
+      }, true)
+    }
+  }
+
   const bluetooth = new Bluetooth()
+  if (typeof BroadcastChannel === 'function') {
+    grantChannel = new BroadcastChannel('oro.bluetooth.grants')
+    grantChannel.onmessage = () => globalThis.dispatchEvent(new Event('bluetooth.grantschanged'))
+  }
 
   Object.defineProperty(globalThis.navigator, 'bluetooth', {
     configurable: true,
@@ -621,59 +1293,48 @@ function installNavigatorBluetooth () {
     get: () => bluetooth
   })
 
-  // Characteristic instance registry for routing notifications
-  const makeKey = (d, s, c) =>
-    `${d}|${String(s).toLowerCase()}|${String(c).toLowerCase()}`
-  const characteristicRegistry = new Map()
-  const deviceRegistry = new Map()
-  const pendingDeviceMetadata = new Map()
-  const chooserRows = new Map()
-  const discoveryCache = new Map()
-  const DEVICE_CACHE_TTL_MS = 45000 // reuse discoveries for 45 seconds to improve UX
-  const MAX_CACHED_DEVICES = 20
-  let chooserActive = false
-  let chooserOverlay = null
-
-  bluetooth._deviceRegistry = deviceRegistry
-
-  const originalGetCharacteristic =
-    BluetoothRemoteGATTService.prototype.getCharacteristic
-  BluetoothRemoteGATTService.prototype.getCharacteristic = async function (
-    uuid
-  ) {
-    const ch = await originalGetCharacteristic.call(this, uuid)
-    try {
-      characteristicRegistry.set(
-        makeKey(this.device.id, this.uuid, ch.uuid),
-        ch
-      )
-    } catch {}
-    return ch
+  for (const type of [BluetoothPermissionResult, ValueEvent, BluetoothAdvertisingEvent, BluetoothManufacturerDataMap, BluetoothServiceDataMap, BluetoothRemoteGATTDescriptor]) {
+    if (!globalThis[type.name]) Object.defineProperty(globalThis, type.name, { configurable: true, value: type })
   }
-
-  const originalGetCharacteristics =
-    BluetoothRemoteGATTService.prototype.getCharacteristics
-  BluetoothRemoteGATTService.prototype.getCharacteristics = async function (
-    uuid
-  ) {
-    const list = await originalGetCharacteristics.call(this, uuid)
-    for (const ch of list) {
-      try {
-        characteristicRegistry.set(
-          makeKey(this.device.id, this.uuid, ch.uuid),
-          ch
-        )
-      } catch {}
-    }
-    return list
+  if (inherited && navigator.permissions) {
+    const query = navigator.permissions.query.bind(navigator.permissions)
+    Object.defineProperty(navigator.permissions, 'query', {
+      configurable: true,
+      value: async descriptor => {
+        if (descriptor?.name !== 'bluetooth') return query(descriptor)
+        const read = bluetoothPermissionReader(descriptor)
+        return new BluetoothPermissionResult(await read(), read)
+      }
+    })
   }
+  globalThis.addEventListener('bluetooth.serviceschanged', ({ detail }) => {
+    const device = devices.get(detail?.deviceId)
+    if (device) refreshDevice(device, () => true, false)
+  })
+  globalThis.addEventListener('bluetooth.watchended', ({ detail }) => endWatch(devices.get(detail?.deviceId), false))
+  globalThis.addEventListener('bluetooth.advertisementreceived', ({ detail }) => {
+    const device = devices.get(detail?.deviceId)
+    if (!device?.watchingAdvertisements) return
+    const dataMap = (entries, key) => new Map((entries ?? []).map(entry => {
+      const bytes = Uint8Array.from(entry.data.match(/../g) ?? [], pair => parseInt(pair, 16))
+      return [entry[key], new DataView(bytes.buffer)]
+    }))
+    device.dispatchEvent(new BluetoothAdvertisingEvent('advertisementreceived', {
+      ...detail,
+      bubbles: true,
+      device,
+      uuids: detail.services,
+      manufacturerData: dataMap(detail.manufacturerData, 'company'),
+      serviceData: dataMap(detail.serviceData, 'uuid')
+    }))
+  })
 
   // Bridge native characteristic updates to instances
   globalThis.addEventListener('bluetooth.characteristicvaluechanged', (e) => {
     const { deviceId, service, characteristic, value, encoding } =
       e.detail || {}
-    const ch = characteristicRegistry.get(
-      makeKey(deviceId, service, characteristic)
+    const ch = characteristics.get(
+      keyFor(deviceId, e.detail?.serviceInstanceId ?? service, e.detail?.characteristicInstanceId ?? characteristic)
     )
     if (!ch) return
 
@@ -684,526 +1345,41 @@ function installNavigatorBluetooth () {
       for (let i = 0; i < bin.length; ++i) arr[i] = bin.charCodeAt(i)
       buf = arr.buffer
     }
-    try {
-      ch.value = new DataView(buf)
-    } catch {}
-    ch.dispatchEvent(new Event('characteristicvaluechanged'))
+    characteristicValues.set(ch, new DataView(buf))
+    ch.dispatchEvent(new Event('characteristicvaluechanged', { bubbles: true }))
   })
 
-  // Track devices created via requestDevice to dispatch standard events
-  const originalRequestDevice = bluetooth.requestDevice.bind(bluetooth)
-  bluetooth.requestDevice = async function (options) {
-    pendingDeviceMetadata.clear()
-    const dev = await originalRequestDevice(options)
-    const key = String(dev.id)
-    try {
-      deviceRegistry.set(key, dev)
-    } catch {}
-    if (pendingDeviceMetadata.has(key)) {
-      updateDeviceMetadataFromDetail(dev, pendingDeviceMetadata.get(key))
-      pendingDeviceMetadata.delete(key)
-    }
-    pendingDeviceMetadata.clear()
-    return dev
-  }
-
-  // Map native disconnect events to spec event on device
-  globalThis.addEventListener('bluetooth.gattserverdisconnected', (e) => {
-    const { deviceId } = e.detail || {}
-    const dev = deviceRegistry.get(String(deviceId))
-    if (!dev) return
-    try {
-      dev.gatt.connected = false
-    } catch {}
-    dev.dispatchEvent(new Event('gattserverdisconnected'))
-  })
-
-  const getPreferredColorScheme = () => {
-    try {
-      return globalThis.matchMedia?.('(prefers-color-scheme: dark)')?.matches
-        ? 'dark'
-        : 'light'
-    } catch {
-      return 'light'
-    }
-  }
-
-  const applyChooserRowTheme = (row, theme) => {
-    const hoverBackground =
-      theme === 'dark' ? 'rgba(255,255,255,0.08)' : '#f8f8f8'
-    const baseBackground = 'transparent'
-    row.dataset.theme = theme
-    row.style.borderTop =
-      theme === 'dark'
-        ? '1px solid rgba(255,255,255,0.08)'
-        : '1px solid #f3f3f3'
-    row.style.background = baseBackground
-    row.style.color = theme === 'dark' ? '#f3f3f4' : '#111111'
-    row.onmouseenter = () => {
-      row.style.background = hoverBackground
-    }
-    row.onmouseleave = () => {
-      row.style.background = baseBackground
-    }
-  }
-
-  const applyButtonTheme = (button, theme) => {
-    if (theme === 'dark') {
-      button.style.background = 'rgba(255,255,255,0.08)'
-      button.style.color = '#f3f3f4'
-      button.style.borderColor = 'rgba(255,255,255,0.15)'
-    } else {
-      button.style.background = '#ffffff'
-      button.style.color = '#222222'
-      button.style.borderColor = 'rgba(0,0,0,0.12)'
-    }
-  }
-
-  const ensurePlaceholderControls = (overlay, list) => {
-    let placeholder = list.querySelector('#socket-bluetooth-placeholder')
-    if (!placeholder) {
-      placeholder = globalThis.document.createElement('div')
-      placeholder.id = 'socket-bluetooth-placeholder'
-      placeholder.style.cssText =
-        'padding:24px;text-align:center;opacity:0.7;font-size:14px;display:flex;flex-direction:column;gap:12px;align-items:center'
-      const message = globalThis.document.createElement('div')
-      message.dataset.role = 'message'
-      message.textContent = 'Scanning for nearby Bluetooth devices…'
-      const actions = globalThis.document.createElement('div')
-      actions.style.cssText =
-        'display:flex;gap:12px;align-items:center;justify-content:center'
-      const button = globalThis.document.createElement('button')
-      button.type = 'button'
-      button.dataset.role = 'refresh'
-      button.style.cssText =
-        'padding:8px 16px;border-radius:6px;border:1px solid rgba(0,0,0,0.15);cursor:pointer;font:inherit;transition:filter .2s ease'
-      actions.append(button)
-      placeholder.append(message, actions)
-      list.replaceChildren(placeholder)
-    }
-    const message = placeholder.querySelector('[data-role=message]')
-    const button = placeholder.querySelector('[data-role=refresh]')
-    applyButtonTheme(button, overlay.dataset.theme || getPreferredColorScheme())
-    button.onmouseenter = () => {
-      if (!button.disabled) button.style.filter = 'brightness(0.96)'
-    }
-    button.onmouseleave = () => {
-      button.style.filter = 'none'
-    }
-    return { placeholder, message, button }
-  }
-
-  const startRefreshTimer = (overlay, list, controls) => {
-    if (!overlay || !list || !chooserActive) return
-    if (overlay.dataset.refreshTimer) {
-      globalThis.clearTimeout(Number(overlay.dataset.refreshTimer))
-      overlay.dataset.refreshTimer = ''
-    }
-    const timerId = globalThis.setTimeout(() => {
-      if (!overlay.isConnected || chooserRows.size > 0 || !chooserActive) return
-      const ctrl = controls ?? ensurePlaceholderControls(overlay, list)
-      if (ctrl.message) ctrl.message.textContent = 'No devices found.'
-      if (ctrl.button) {
-        ctrl.button.disabled = false
-        ctrl.button.style.opacity = '1'
-        ctrl.button.textContent = 'Refresh'
-        applyButtonTheme(
-          ctrl.button,
-          overlay.dataset.theme || getPreferredColorScheme()
-        )
-      }
-    }, 30000)
-    overlay.dataset.refreshTimer = String(timerId)
-  }
-
-  const triggerDiscoveryRefresh = async (overlay, list, controls) => {
-    if (!overlay || !list || !controls || !chooserActive) return
-    const { message, button } = controls
-    if (message) message.textContent = 'Scanning for nearby Bluetooth devices…'
-    chooserRows.forEach(({ row }) => {
-      try {
-        row.remove()
-      } catch {}
-    })
-    chooserRows.clear()
-    if (button) {
-      button.disabled = true
-      button.style.opacity = '0.6'
-      button.textContent = 'Refreshing…'
-    }
-    startRefreshTimer(overlay, list, controls)
-    try {
-      const res = await ipc.request('bluetooth.restartDiscovery')
-      if (res?.err || res?.data?.scheduled === false) {
-        throw new Error('refresh failed')
-      }
-      if (button) {
-        button.disabled = false
-        button.style.opacity = '1'
-        button.textContent = 'Refresh'
-        applyButtonTheme(
-          button,
-          overlay.dataset.theme || getPreferredColorScheme()
-        )
-      }
-    } catch {
-      if (message) message.textContent = 'Unable to refresh scan'
-      if (button) {
-        button.disabled = false
-        button.style.opacity = '1'
-        button.textContent = 'Retry'
-        applyButtonTheme(
-          button,
-          overlay.dataset.theme || getPreferredColorScheme()
-        )
-      }
-    }
-  }
-
-  function ensureChooser (forceCreate = false) {
-    if (!globalThis.document) return null
-    if (chooserOverlay && chooserOverlay.isConnected) return chooserOverlay
-    if (!forceCreate) {
-      return chooserOverlay && chooserOverlay.isConnected
-        ? chooserOverlay
-        : null
-    }
-    chooserRows.forEach(({ row }) => {
-      try {
-        row.remove()
-      } catch {}
-    })
-    chooserRows.clear()
-
-    const doc = globalThis.document
-    const overlay = doc.createElement('div')
-    overlay.id = 'socket-bluetooth-chooser'
-    overlay.style.cssText =
-      'position:fixed;inset:0;z-index:2147483647;display:flex;align-items:center;justify-content:center;font-family:system-ui,sans-serif;transition:background-color .2s ease'
-    const panel = doc.createElement('div')
-    panel.style.cssText =
-      'min-width:320px;max-width:480px;max-height:70vh;overflow:auto;border-radius:8px;box-shadow:0 12px 40px rgba(0,0,0,.3);transition:background-color .2s ease,color .2s ease'
-    const header = doc.createElement('div')
-    header.textContent = 'Select a Bluetooth device'
-    header.style.cssText =
-      'padding:12px 16px;font-weight:600;transition:border-color .2s ease'
-    const list = doc.createElement('div')
-    list.id = 'socket-bluetooth-chooser-list'
-    list.style.cssText = 'display:flex;flex-direction:column'
-    const actions = doc.createElement('div')
-    actions.style.cssText =
-      'display:flex;gap:8px;justify-content:flex-end;padding:12px 16px;transition:border-color .2s ease'
-    const cancel = doc.createElement('button')
-    cancel.type = 'button'
-    cancel.textContent = 'Cancel'
-    cancel.style.cssText =
-      'padding:8px 16px;border-radius:6px;border:1px solid transparent;cursor:pointer;font:inherit;transition:background-color .2s ease,color .2s ease,border-color .2s ease'
-    let cancelling = false
-    const handleCancel = async () => {
-      if (cancelling) return
-      cancelling = true
-      cancel.dataset.busy = '1'
-      cancel.style.opacity = '0.6'
-      cancel.textContent = 'Cancelling…'
-      try {
-        const res = await ipc.request('bluetooth.cancelRequest')
-        if (res?.err) throw res.err
-      } catch {}
-      chooserActive = false
-      overlay.remove()
-    }
-    cancel.onclick = () => {
-      handleCancel().catch(() => {})
-    }
-
-    actions.appendChild(cancel)
-    panel.append(header, list, actions)
-    overlay.append(panel)
-    overlay.addEventListener('click', (e) => {
-      if (e.target === overlay) handleCancel().catch(() => {})
-    })
-    const body = doc.body
-    const previousOverflow = body ? body.style.overflow : ''
-    overlay.dataset.prevOverflow = previousOverflow ?? ''
-    if (body) body.style.overflow = 'hidden'
-    doc.body.append(overlay)
-
-    const applyTheme = () => {
-      const theme = getPreferredColorScheme()
-      overlay.dataset.theme = theme
-      if (theme === 'dark') {
-        overlay.style.background = 'rgba(0,0,0,0.6)'
-        panel.style.background = '#1f1f20'
-        panel.style.color = '#f3f3f4'
-        header.style.borderBottom = '1px solid rgba(255,255,255,0.1)'
-        actions.style.borderTop = '1px solid rgba(255,255,255,0.1)'
-        cancel.style.background = 'rgba(255,255,255,0.08)'
-        cancel.style.color = '#f3f3f4'
-        cancel.style.borderColor = 'rgba(255,255,255,0.15)'
-      } else {
-        overlay.style.background = 'rgba(0,0,0,0.35)'
-        panel.style.background = '#ffffff'
-        panel.style.color = '#111111'
-        header.style.borderBottom = '1px solid #eee'
-        actions.style.borderTop = '1px solid #eee'
-        cancel.style.background = '#ffffff'
-        cancel.style.color = '#222222'
-        cancel.style.borderColor = 'rgba(0,0,0,0.12)'
-      }
-      chooserRows.forEach(({ row }) => applyChooserRowTheme(row, theme))
-      const placeholderButton = list.querySelector(
-        '#socket-bluetooth-placeholder [data-role=refresh]'
-      )
-      if (placeholderButton) applyButtonTheme(placeholderButton, theme)
-    }
-
-    const watcher = globalThis.matchMedia?.('(prefers-color-scheme: dark)')
-    const updateTheme = () => applyTheme()
-    if (watcher) {
-      try {
-        watcher.addEventListener('change', updateTheme)
-      } catch {
-        watcher.addListener(updateTheme)
-      }
-    }
-
-    let cleaned = false
-    const cleanup = () => {
-      if (cleaned) return
-      cleaned = true
-      if (watcher) {
-        try {
-          watcher.removeEventListener('change', updateTheme)
-        } catch {
-          watcher.removeListener(updateTheme)
-        }
-      }
-      if (overlay.dataset.refreshTimer) {
-        globalThis.clearTimeout(Number(overlay.dataset.refreshTimer))
-        overlay.dataset.refreshTimer = ''
-      }
-      if (body) {
-        body.style.overflow = overlay.dataset.prevOverflow ?? ''
-      }
-      chooserRows.clear()
-      chooserOverlay = null
-      chooserActive = false
-    }
-    const originalRemove = overlay.remove.bind(overlay)
-    overlay.remove = () => {
-      cleanup()
-      originalRemove()
-    }
-
-    applyTheme()
-    chooserOverlay = overlay
-    return chooserOverlay
-  }
-
-  const pruneDiscoveryCache = () => {
-    const now = Date.now()
-    for (const [key, entry] of discoveryCache) {
-      if (!entry || !entry.expires || entry.expires <= now) {
-        discoveryCache.delete(key)
-      }
-    }
-  }
-
-  const recordDiscoveryInCache = (id, name, rssi) => {
-    if (!id || !name) return
-    pruneDiscoveryCache()
-    const now = Date.now()
-    const entry = {
-      id,
-      name,
-      rssi: typeof rssi === 'number' ? rssi : null,
-      lastSeen: now,
-      expires: now + DEVICE_CACHE_TTL_MS
-    }
-    if (discoveryCache.has(id)) discoveryCache.delete(id)
-    discoveryCache.set(id, entry)
-    if (discoveryCache.size > MAX_CACHED_DEVICES) {
-      const oldest = discoveryCache.keys().next().value
-      if (oldest) discoveryCache.delete(oldest)
-    }
-  }
-
-  const renderChooserRow = (detail, overlay, list) => {
-    if (!overlay || !list || !detail) return false
-    const id = detail.id != null ? String(detail.id) : ''
-    if (!id) return false
-    const label = typeof detail.name === 'string' ? detail.name.trim() : ''
-    if (!label) return false
-    const strength = typeof detail.rssi === 'number' ? `${detail.rssi} dBm` : ''
-
-    const placeholder = list.querySelector('#socket-bluetooth-placeholder')
-    if (placeholder) placeholder.remove()
-
-    if (chooserRows.has(id)) {
-      const entry = chooserRows.get(id)
-      entry.name.textContent = label
-      entry.rssi.textContent = strength
-      return true
-    }
-
-    const row = globalThis.document.createElement('button')
-    row.type = 'button'
-    row.style.cssText =
-      'display:flex;justify-content:space-between;align-items:center;width:100%;padding:12px 16px;border:none;cursor:pointer;text-align:left;font:inherit;background:transparent;transition:background-color .2s ease,color .2s ease'
-    row.dataset.deviceId = id
-    const left = globalThis.document.createElement('div')
-    left.textContent = label
-    const right = globalThis.document.createElement('div')
-    right.textContent = strength
-    applyChooserRowTheme(
-      row,
-      overlay.dataset.theme || getPreferredColorScheme()
-    )
-    row.append(left, right)
-
-    let selecting = false
-    row.onclick = async () => {
-      if (selecting || !chooserActive) return
-      selecting = true
-      row.disabled = true
-      row.style.opacity = '0.6'
-      try {
-        const res = await ipc.request('bluetooth.chooseDevice', {
-          deviceId: id
-        })
-        if (res?.err) throw res.err
-        chooserActive = false
-        overlay.remove()
-      } catch {
-        row.disabled = false
-        row.style.opacity = '1'
-        selecting = false
-      }
-    }
-
-    chooserRows.set(id, { row, name: left, rssi: right })
-    list.append(row)
-    return true
-  }
-
-  const seedChooserFromCache = (overlay, list, controls) => {
-    pruneDiscoveryCache()
-    const entries = Array.from(discoveryCache.values()).sort(
-      (a, b) => (b.lastSeen || 0) - (a.lastSeen || 0)
-    )
-    let seeded = false
-    for (const entry of entries) {
-      if (renderChooserRow(entry, overlay, list)) seeded = true
-    }
-    if (seeded && controls) {
-      if (controls.message) {
-        controls.message.textContent =
-          'Select a previously seen device or refresh to rescan.'
-      }
-      if (controls.button) {
-        controls.button.disabled = false
-        controls.button.style.opacity = '1'
-        controls.button.textContent = 'Refresh'
-        applyButtonTheme(
-          controls.button,
-          overlay.dataset.theme || getPreferredColorScheme()
-        )
-      }
-    }
-    return seeded
-  }
-
-  const showScanningState = () => {
-    chooserActive = true
-    const overlay = ensureChooser(true)
-    if (!overlay) return
-    const list = overlay.querySelector('#socket-bluetooth-chooser-list')
-    if (!list) return
-    chooserRows.forEach(({ row }) => {
-      try {
-        row.remove()
-      } catch {}
-    })
-    chooserRows.clear()
-    const controls = ensurePlaceholderControls(overlay, list)
-    if (controls.message) {
-      controls.message.textContent = 'Scanning for nearby Bluetooth devices…'
-    }
-    if (controls.button) {
-      controls.button.disabled = true
-      controls.button.style.opacity = '0.6'
-      controls.button.textContent = 'Refresh'
-      setTimeout(() => {
-        if (!controls.button.isConnected || !chooserActive) return
-        controls.button.disabled = false
-        controls.button.style.opacity = '1'
-      }, 2000)
-      controls.button.onclick = () => {
-        if (!chooserActive) return
-        triggerDiscoveryRefresh(overlay, list, controls)
-      }
-    }
-    const seeded = seedChooserFromCache(overlay, list, controls)
-    if (!seeded && controls.button) {
-      controls.button.disabled = true
-      controls.button.style.opacity = '0.6'
-      controls.button.textContent = 'Refresh'
-    }
-    startRefreshTimer(overlay, list, controls)
-  }
-
-  globalThis.addEventListener('bluetooth.chooserequest', showScanningState)
-  globalThis.addEventListener('bluetooth.discoverystarted', showScanningState)
-  globalThis.addEventListener('bluetooth.devicefound', (e) => {
-    const detail = e.detail || {}
-    const id = detail.id != null ? String(detail.id) : ''
-    const name = typeof detail.name === 'string' ? detail.name : ''
-    const rssi = detail.rssi
-    if (id) {
-      pendingDeviceMetadata.set(id, detail)
-      const device = deviceRegistry.get(id)
-      if (device) {
-        updateDeviceMetadataFromDetail(device, detail)
-        pendingDeviceMetadata.delete(id)
-      }
-    }
-    const manufacturerMap = createManufacturerMap(detail.manufacturerData)
-    if (manufacturerMap.size > 0) {
-      detail.manufacturerDataMap = manufacturerMap
-    }
-    if (Array.isArray(detail.services)) {
-      detail.services = detail.services.map((s) => String(s).toLowerCase())
-    }
-
-    const label = name && name.trim ? name.trim() : ''
-    if (!label) return
-    if (!id) return
-
-    recordDiscoveryInCache(id, label, rssi)
-
-    if (!chooserActive) return
-    const overlay = ensureChooser()
-    if (!overlay) return
-    const list = overlay.querySelector('#socket-bluetooth-chooser-list')
-    if (!list) return
-    if (overlay.dataset.refreshTimer) {
-      globalThis.clearTimeout(Number(overlay.dataset.refreshTimer))
-      overlay.dataset.refreshTimer = ''
-    }
-    renderChooserRow({ id, name: label, rssi }, overlay, list)
-    startRefreshTimer(overlay, list)
+  globalThis.addEventListener('bluetooth.gattserverdisconnected', (event) => {
+    const device = devices.get(event.detail?.deviceId)
+    if (!device) return
+    invalidateDevice(device)
+    device.dispatchEvent(new Event('gattserverdisconnected', { bubbles: true }))
   })
 }
 
 try {
   installNavigatorBluetooth()
+  if (globalThis.document && globalThis.top?.document) {
+    globalThis.top.addEventListener('oro-usb-document', installNavigatorBluetooth)
+    if (globalThis.top !== globalThis) {
+      globalThis.addEventListener('pagehide', () => {
+        globalThis.top.removeEventListener('oro-usb-document', installNavigatorBluetooth)
+      }, { once: true })
+    }
+  }
 } catch {}
 
 export {
+  bluetoothPermissionReader,
+  ValueEvent,
+  BluetoothUUID,
+  BluetoothAdvertisingEvent,
+  BluetoothRemoteGATTDescriptor,
   Bluetooth,
   BluetoothDevice,
   BluetoothRemoteGATTServer,
   BluetoothRemoteGATTService,
   BluetoothRemoteGATTCharacteristic,
-  BluetoothManufacturerDataMap
+  BluetoothManufacturerDataMap,
+  BluetoothServiceDataMap
 }

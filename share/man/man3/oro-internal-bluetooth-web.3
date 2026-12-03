@@ -10,6 +10,219 @@ import * as module from 'oro:internal/bluetooth\-web'
 oro:internal/bluetooth\-web is a JavaScript API module exposed by the Oro Runtime.
 .SH REFERENCE
 .TP
+\fBconstructor(entries)\fR
+Documented method exposed by this module.
+\fBParameters:\fR
+.br
+\fIentries\fR (Iterable<[K, DataView]>; optional)
+.TP
+\fBget(key)\fR
+Documented method exposed by this module.
+\fBParameters:\fR
+.br
+\fIkey\fR (K; required)
+.TP
+\fBhas(key)\fR
+Documented method exposed by this module.
+\fBParameters:\fR
+.br
+\fIkey\fR (K; required)
+.TP
+\fBforEach(callback, thisArg)\fR
+Documented method exposed by this module.
+\fBParameters:\fR
+.br
+\fIcallback\fR ((value: DataView, key: K, map: BluetoothDataMap<K>) => void; required)
+.br
+\fIthisArg\fR (unknown; optional)
+.TP
+\fBconstructor(characteristic, uuid)\fR
+Documented method exposed by this module.
+\fBParameters:\fR
+.br
+\fIcharacteristic\fR (BluetoothRemoteGATTCharacteristic; required)
+.br
+\fIuuid\fR (string; required)
+.TP
+\fBreadValue()\fR
+Read the current descriptor value.
+\fBReturns:\fR
+.br
+\fIPromise<DataView>\fR
+.TP
+\fBwriteValue(value)\fR
+Write a descriptor and retain its acknowledged value.
+\fBParameters:\fR
+.br
+\fIvalue\fR (BufferSource; required)
+\fBReturns:\fR
+.br
+\fIPromise<void>\fR
+.TP
+\fBvalue()\fR
+Most recently read or notified value. @returns {DataView|null}
+\fBReturns:\fR
+.br
+\fIDataView \\| null\fR
+.TP
+\fBgetDescriptors(uuid)\fR
+Discover matching descriptors on this characteristic.
+\fBParameters:\fR
+.br
+\fIuuid\fR (BluetoothUUIDValue; optional)
+\fBReturns:\fR
+.br
+\fIPromise<BluetoothRemoteGATTDescriptor[]>\fR
+.TP
+\fBgetDescriptor(uuid)\fR
+Discover the first descriptor of the given type.
+\fBParameters:\fR
+.br
+\fIuuid\fR (BluetoothUUIDValue; required)
+\fBReturns:\fR
+.br
+\fIPromise<BluetoothRemoteGATTDescriptor>\fR
+.TP
+\fBreadValue()\fR
+Read the current characteristic value.
+\fBReturns:\fR
+.br
+\fIPromise<DataView>\fR
+.TP
+\fBwriteValue(value)\fR
+Write a characteristic value.
+\fBParameters:\fR
+.br
+\fIvalue\fR (BufferSource; required)
+\fBReturns:\fR
+.br
+\fIPromise<void>\fR
+.TP
+\fBwriteValueWithResponse(value)\fR
+Documented method exposed by this module.
+\fBParameters:\fR
+.br
+\fIvalue\fR (BufferSource; required)
+\fBReturns:\fR
+.br
+\fIPromise<void>\fR
+.TP
+\fBwriteValueWithoutResponse(value)\fR
+Documented method exposed by this module.
+\fBParameters:\fR
+.br
+\fIvalue\fR (BufferSource; required)
+\fBReturns:\fR
+.br
+\fIPromise<void>\fR
+.TP
+\fBstartNotifications()\fR
+Subscribe to characteristic updates.
+\fBReturns:\fR
+.br
+\fIPromise<BluetoothRemoteGATTCharacteristic>\fR
+.TP
+\fBstopNotifications()\fR
+Unsubscribe from characteristic updates.
+\fBReturns:\fR
+.br
+\fIPromise<BluetoothRemoteGATTCharacteristic>\fR
+.TP
+\fBgetIncludedServices(uuid)\fR
+Discover the services directly included by this service.
+\fBParameters:\fR
+.br
+\fIuuid\fR (BluetoothUUIDValue; optional)
+\fBReturns:\fR
+.br
+\fIPromise<BluetoothRemoteGATTService[]>\fR
+.TP
+\fBgetIncludedService(uuid)\fR
+Discover the first directly included service of the given type.
+\fBParameters:\fR
+.br
+\fIuuid\fR (BluetoothUUIDValue; required)
+\fBReturns:\fR
+.br
+\fIPromise<BluetoothRemoteGATTService>\fR
+.TP
+\fBgetCharacteristic(uuid)\fR
+Look up a characteristic.
+\fBParameters:\fR
+.br
+\fIuuid\fR (BluetoothUUIDValue; required)
+\fBReturns:\fR
+.br
+\fIPromise<BluetoothRemoteGATTCharacteristic>\fR
+.TP
+\fBgetCharacteristics(uuid)\fR
+List matching characteristics.
+\fBParameters:\fR
+.br
+\fIuuid\fR (BluetoothUUIDValue; optional)
+\fBReturns:\fR
+.br
+\fIPromise<BluetoothRemoteGATTCharacteristic[]>\fR
+.TP
+\fBconnect()\fR
+Connect to the remote GATT server.
+\fBReturns:\fR
+.br
+\fIPromise<BluetoothRemoteGATTServer>\fR
+.TP
+\fBdisconnect()\fR
+Release this document’s connection.
+.TP
+\fBgetPrimaryService(uuid)\fR
+Look up a granted primary service.
+\fBParameters:\fR
+.br
+\fIuuid\fR (BluetoothUUIDValue; required)
+\fBReturns:\fR
+.br
+\fIPromise<BluetoothRemoteGATTService>\fR
+.TP
+\fBgetPrimaryServices(uuid)\fR
+List granted primary services.
+\fBParameters:\fR
+.br
+\fIuuid\fR (BluetoothUUIDValue; optional)
+\fBReturns:\fR
+.br
+\fIPromise<BluetoothRemoteGATTService[]>\fR
+.TP
+\fBconstructor(type, init)\fR
+Documented method exposed by this module.
+\fBParameters:\fR
+.br
+\fItype\fR (string; required)
+.br
+\fIinit\fR (BluetoothAdvertisingEventInit; required)
+.TP
+\fBname()\fR
+Documented method exposed by this module.
+\fBReturns:\fR
+.br
+\fIstring \\| null\fR
+.TP
+\fBappearance()\fR
+Documented method exposed by this module.
+\fBReturns:\fR
+.br
+\fInumber \\| null\fR
+.TP
+\fBtxPower()\fR
+Documented method exposed by this module.
+\fBReturns:\fR
+.br
+\fInumber \\| null\fR
+.TP
+\fBrssi()\fR
+Documented method exposed by this module.
+\fBReturns:\fR
+.br
+\fInumber \\| null\fR
+.TP
 \fBconstructor(options)\fR
 Documented method exposed by this module.
 \fBParameters:\fR
@@ -23,3 +236,54 @@ Documented method exposed by this module.
 \fIoptions.services\fR (string[]; optional)
 .br
 \fIoptions.manufacturerData\fR (any; optional)
+.TP
+\fBwatchingAdvertisements()\fR
+Whether the runtime is watching this device's advertisements. @returns {boolean}
+\fBReturns:\fR
+.br
+\fIboolean\fR
+.TP
+\fBwatchAdvertisements(options)\fR
+Receive advertisements from this device until aborted or forgotten.
+\fBParameters:\fR
+.br
+\fIoptions\fR (WatchAdvertisementsOptions; optional)
+\fBReturns:\fR
+.br
+\fIPromise<void>\fR
+.TP
+\fBforget()\fR
+Revoke this device grant.
+\fBReturns:\fR
+.br
+\fIPromise<void>\fR
+.TP
+\fBreferringDevice()\fR
+The device that caused this navigation, when supported by the navigation source.
+\fBReturns:\fR
+.br
+\fIBluetoothDevice \\| null\fR
+.TP
+\fBonavailabilitychanged()\fR
+Documented method exposed by this module.
+.TP
+\fBrequestDevice(options)\fR
+Open the native device chooser.
+\fBParameters:\fR
+.br
+\fIoptions\fR (BluetoothRequestOptions; optional)
+\fBReturns:\fR
+.br
+\fIPromise<BluetoothDevice>\fR
+.TP
+\fBgetDevices()\fR
+List devices granted to this application.
+\fBReturns:\fR
+.br
+\fIPromise<BluetoothDevice[]>\fR
+.TP
+\fBgetAvailability()\fR
+Query the Bluetooth adapter.
+\fBReturns:\fR
+.br
+\fIPromise<boolean>\fR

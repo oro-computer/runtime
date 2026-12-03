@@ -9,29 +9,12 @@
 namespace oro::runtime::core::services {
   using oro::runtime::string::toLowerCase;
 
-  // Backend factory provided by platform-specific TUs when available.
-  // Declare as weak so linking succeeds on platforms without a backend.
-  std::unique_ptr<Bluetooth::Backend> makeBluetoothBackend(Bluetooth& svc) __attribute__((weak));
+  std::unique_ptr<Bluetooth::Backend> makeBluetoothBackend (Bluetooth&);
 
-#if defined(__linux__) && !defined(__ANDROID__)
-  extern bool oro_runtime_bluetooth_linux_link_anchor();
-  [[maybe_unused]] static const bool bluetooth_linux_backend_forced_link =
-    oro_runtime_bluetooth_linux_link_anchor();
+  static Bluetooth::Backend* ensureBackend (Bluetooth* svc) {
+#if ORO_RUNTIME_PLATFORM_APPLE || ORO_RUNTIME_PLATFORM_WINDOWS || ORO_RUNTIME_PLATFORM_LINUX || ORO_RUNTIME_PLATFORM_ANDROID
+    if (!svc->backend) svc->backend = makeBluetoothBackend(*svc);
 #endif
-
-  // Ensure backend can be created lazily (helper inside namespace)
-  static inline Bluetooth::Backend* ensureBackend(Bluetooth* svc) {
-    if (!svc->backend) {
-      if (makeBluetoothBackend) {
-        debug("[bluetooth] ensureBackend creating backend via factory");
-        svc->backend = makeBluetoothBackend(*svc);
-        if (!svc->backend) {
-          debug("[bluetooth] backend factory returned nullptr");
-        }
-      } else {
-        debug("[bluetooth] no backend factory available; will fall back to stub");
-      }
-    }
     return svc->backend.get();
   }
 
@@ -47,596 +30,437 @@ namespace oro::runtime::core::services {
 
   String Bluetooth::normalizeUUID (const String& uuid) {
     const auto lower = toLowerCase(uuid);
-    if (lower.size() == 4) {
-      char buf[37];
-      snprintf(buf, sizeof(buf), "0000%s-0000-1000-8000-00805f9b34fb", lower.c_str());
-      return String(buf);
+    const auto hex = [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); };
+    if ((lower.size() == 4 || lower.size() == 8) && std::all_of(lower.begin(), lower.end(), hex)) {
+      return String(8 - lower.size(), '0') + lower + "-0000-1000-8000-00805f9b34fb";
+    }
+    if (lower.size() != 36) return "";
+    for (size_t i = 0; i < lower.size(); ++i) {
+      const bool hyphen = i == 8 || i == 13 || i == 18 || i == 23;
+      if (hyphen ? lower[i] != '-' : !hex(lower[i])) return "";
     }
     return lower;
   }
 
-  static inline void assignTypeError (JSON::Object*& errorOut, const char* message) {
-    if (!errorOut) return;
-    *errorOut = JSON::Object::Entries {{
-      {"type", "TypeError"},
-      {"message", String(message)}
-    }};
+  String Bluetooth::attributeId (const String& uuid, const String& instance) {
+    return normalizeUUID(uuid) + "#" + instance;
   }
 
-  static bool parseUUIDEntry (const JSON::Any& value, String& out) {
+  String Bluetooth::attributeUUID (const String& id) {
+    return normalizeUUID(id.substr(0, id.find('#')));
+  }
+
+  static unsigned integer (const JSON::Any& value, unsigned maximum) {
+    if (!value.isNumber()) throw std::invalid_argument("Expected an unsigned integer");
+    const auto n = value.as<JSON::Number>().value();
+    if (!(n >= 0 && n <= maximum) || n != static_cast<unsigned>(n)) throw std::invalid_argument("Integer outside supported range");
+    return static_cast<unsigned>(n);
+  }
+
+  static String uuidValue (const JSON::Any& value) {
+    if (value.isNumber()) {
+      char text[9];
+      snprintf(text, sizeof(text), "%08x", integer(value, UINT32_MAX));
+      return Bluetooth::normalizeUUID(text);
+    }
+    const auto uuid = value.isString() ? Bluetooth::normalizeUUID(value.as<JSON::String>().value()) : "";
+    if (uuid.empty()) throw std::invalid_argument("Invalid Bluetooth UUID");
+    return uuid;
+  }
+
+  static const JSON::Array& array (const JSON::Any& value, bool allowEmpty = false) {
+    if (!value.isArray() || (!allowEmpty && !value.as<JSON::Array>().size())) throw std::invalid_argument("Expected a non-empty array");
+    return value.as<JSON::Array>();
+  }
+
+  static Bluetooth::DataPattern dataPattern (const JSON::Object& object) {
+    Bluetooth::DataPattern pattern;
+    if (object.has("dataPrefix")) {
+      for (const auto& byte : array(object.get("dataPrefix"))) pattern.prefix.push_back(integer(byte, 255));
+    }
+    const auto key = object.has("mask") ? "mask" : "dataMask";
+    if (object.has(key)) {
+      for (const auto& byte : array(object.get(key))) pattern.mask.push_back(integer(byte, 255));
+      if (pattern.mask.size() != pattern.prefix.size()) throw std::invalid_argument("mask length must match dataPrefix");
+    } else {
+      pattern.mask.assign(pattern.prefix.size(), 255);
+    }
+    return pattern;
+  }
+
+  static Bluetooth::DeviceFilter parseFilter (const JSON::Any& entry) {
+    if (!entry.isObject()) throw std::invalid_argument("Expected a Bluetooth device filter");
+    const auto& object = entry.as<JSON::Object>();
+    Bluetooth::DeviceFilter filter;
+    if (object.has("services")) {
+      for (const auto& value : array(object.get("services"))) filter.services.push_back(uuidValue(value));
+    }
+    for (const auto key : {"name", "namePrefix"}) {
+      if (!object.has(key)) continue;
+      if (!object.get(key).isString()) throw std::invalid_argument("Bluetooth name must be a string");
+      const auto name = object.get(key).as<JSON::String>().value();
+      if (name.size() > 248) throw std::invalid_argument("Bluetooth name is too long");
+      if (String(key) == "name") {
+        filter.hasName = true;
+        filter.name = name;
+      } else {
+        if (name.empty()) throw std::invalid_argument("namePrefix must be non-empty");
+        filter.hasNamePrefix = true;
+        filter.namePrefix = name;
+      }
+    }
+    if (object.has("manufacturerData")) {
+      for (const auto& entry : array(object.get("manufacturerData"))) {
+        if (!entry.isObject()) throw std::invalid_argument("Invalid manufacturer data filter");
+        const auto& data = entry.as<JSON::Object>();
+        const auto company = integer(data.get("companyIdentifier"), 65535);
+        auto pattern = dataPattern(data);
+        if (company == 0x4c && !pattern.prefix.empty() && pattern.mask.front() == 255 && pattern.prefix.front() == 2) {
+          throw std::domain_error("Restricted manufacturer data");
+        }
+        if (!filter.manufacturerData.emplace(company, std::move(pattern)).second) throw std::invalid_argument("Duplicate company identifier");
+      }
+    }
+    if (object.has("serviceData")) {
+      for (const auto& entry : array(object.get("serviceData"))) {
+        if (!entry.isObject()) throw std::invalid_argument("Invalid service data filter");
+        const auto& data = entry.as<JSON::Object>();
+        if (!filter.serviceData.emplace(uuidValue(data.get("service")), dataPattern(data)).second) {
+          throw std::invalid_argument("Duplicate service data UUID");
+        }
+      }
+    }
+    if (filter.services.empty() && !filter.hasName && !filter.hasNamePrefix && filter.manufacturerData.empty() && filter.serviceData.empty()) {
+      throw std::invalid_argument("Empty Bluetooth filter");
+    }
+    return filter;
+  }
+
+  bool Bluetooth::parseRequestDeviceOptions (const JSON::Any& input, ParsedRequestDeviceOptions& out,
+    JSON::Object* error, ParsedRequestDeviceOptions::ServiceMatchMode mode) {
     try {
-      if (value.type == JSON::Type::Number) {
-        auto num = value.as<JSON::Number>().value();
-        if (num < 0 || num > 0xFFFFFFFF) return false;
-        char buf[9];
-        snprintf(buf, sizeof(buf), "%04x", (uint32_t) num);
-        out = Bluetooth::normalizeUUID(String(buf));
-        return true;
+      if (!input.isObject()) throw std::invalid_argument("Expected Bluetooth request options");
+      const auto& options = input.as<JSON::Object>();
+      out = {};
+      out.servicesMatch = mode;
+      if (options.has("optionalManufacturerData")) {
+        for (const auto& value : array(options.get("optionalManufacturerData"), true)) {
+          out.optionalManufacturers.insert(integer(value, 65535));
+        }
       }
-      if (value.type == JSON::Type::String) {
-        out = Bluetooth::normalizeUUID(value.str());
-        return out.size() > 0;
+      out.acceptAllDevices = options.get("acceptAllDevices").isBoolean() && options.get("acceptAllDevices").as<JSON::Boolean>().value();
+      if (out.acceptAllDevices == options.has("filters") || (out.acceptAllDevices && options.has("exclusionFilters"))) {
+        throw std::invalid_argument("Choose either filters or acceptAllDevices");
       }
-    } catch (...) {
-      return false;
+      if (options.has("filters")) {
+        for (const auto& entry : array(options.get("filters"))) out.filters.push_back(parseFilter(entry));
+      }
+      if (options.has("exclusionFilters")) {
+        for (const auto& entry : array(options.get("exclusionFilters"))) out.exclusions.push_back(parseFilter(entry));
+      }
+      if (options.has("optionalServices")) {
+        for (const auto& entry : array(options.get("optionalServices"), true)) out.optionalServices.push_back(uuidValue(entry));
+      }
+      if (options.has("timeoutMs")) out.timeoutMs = integer(options.get("timeoutMs"), INT32_MAX);
+      if (options.has("servicesMatch")) {
+        const auto& value = options.get("servicesMatch");
+        const auto match = value.isString() ? value.as<JSON::String>().value() : "";
+        if (match != "any" && match != "all") throw std::invalid_argument("Invalid servicesMatch");
+        out.servicesMatch = match == "any" ? ParsedRequestDeviceOptions::ServiceMatchMode::Any : ParsedRequestDeviceOptions::ServiceMatchMode::All;
+      }
+      return true;
+    } catch (const std::domain_error& e) {
+      if (error) *error = JSON::Object::Entries{{"type", "SecurityError"}, {"message", e.what()}};
+    } catch (const std::exception& e) {
+      if (error) *error = JSON::Object::Entries{{"type", "TypeError"}, {"message", e.what()}};
     }
     return false;
   }
 
-  bool Bluetooth::parseRequestDeviceOptions (
-    const JSON::Any& optionsAny,
-    ParsedRequestDeviceOptions& out,
-    JSON::Object* error,
-    ParsedRequestDeviceOptions::ServiceMatchMode defaultMode
-  ) {
-    out = ParsedRequestDeviceOptions{};
-    out.servicesMatch = defaultMode;
-    out.timeoutMs = -1;
-
-    const JSON::Any* optionsResolved = &optionsAny;
-    JSON::Any parsedOptions;
-
-    if (optionsAny.type != JSON::Type::Object) {
-      debug("[bluetooth] parseRequestDeviceOptions received non-object (type=%d) payload=%s", (int) optionsAny.type, optionsAny.str().c_str());
-      try {
-        parsedOptions = JSON::parse(optionsAny.str());
-        optionsResolved = &parsedOptions;
-        debug("[bluetooth] parseRequestDeviceOptions parsed payload into type=%d", (int) optionsResolved->type);
-      } catch (...) {
-        debug("[bluetooth] parseRequestDeviceOptions JSON parse failed");
-        assignTypeError(error, "options must be an object");
-        return false;
+  template<class Key>
+  static bool matchData (const Map<Key, Bluetooth::DataPattern>& required, const Map<Key, Vector<uint8_t>>& advertised) {
+    for (const auto& [key, pattern] : required) {
+      const auto it = advertised.find(key);
+      if (it == advertised.end() || it->second.size() < pattern.prefix.size()) return false;
+      for (size_t i = 0; i < pattern.prefix.size(); ++i) {
+        if (((it->second[i] ^ pattern.prefix[i]) & pattern.mask[i]) != 0) return false;
       }
     }
-
-    if (optionsResolved->type != JSON::Type::Object) {
-      assignTypeError(error, "options must be an object");
-      return false;
-    }
-
-    const auto& options = optionsResolved->as<JSON::Object>();
-
-    if (options.has("acceptAllDevices")) {
-      const auto& v = options.get("acceptAllDevices");
-      if (v.type == JSON::Type::Boolean) {
-        out.acceptAllDevices = (bool) v.as<JSON::Boolean>().value();
-      } else {
-        out.acceptAllDevices = (v.str() == "true" || v.str() == "1");
-      }
-    }
-
-    if (options.has("optionalServices")) {
-      const auto& optional = options.get("optionalServices");
-      if (optional.type != JSON::Type::Array) {
-        assignTypeError(error, "optionalServices must be an array");
-        return false;
-      }
-      const auto& arr = optional.as<JSON::Array>();
-      for (size_t i = 0; i < arr.size(); ++i) {
-        String uuid;
-        if (!parseUUIDEntry(arr[i], uuid)) {
-          assignTypeError(error, "optionalServices entries must be UUID strings or numbers");
-          return false;
-        }
-        out.optionalServices.push_back(std::move(uuid));
-      }
-    }
-
-    if (options.has("servicesMatch")) {
-      const auto& modeAny = options.get("servicesMatch");
-      const auto mode = toLowerCase(modeAny.str());
-      if (mode == "any") {
-        out.servicesMatch = ParsedRequestDeviceOptions::ServiceMatchMode::Any;
-      } else if (mode.empty() || mode == "all") {
-        out.servicesMatch = ParsedRequestDeviceOptions::ServiceMatchMode::All;
-      } else {
-        assignTypeError(error, "servicesMatch must be 'all' or 'any'");
-        return false;
-      }
-    }
-
-    if (options.has("timeoutMs")) {
-      const auto& tm = options.get("timeoutMs");
-      try {
-        int value = -1;
-        if (tm.type == JSON::Type::Number) {
-          value = (int) tm.as<JSON::Number>().value();
-        } else {
-          value = std::stoi(tm.str());
-        }
-        if (value >= 0) {
-          out.timeoutMs = value;
-        }
-      } catch (...) {
-        out.timeoutMs = -1;
-      }
-    }
-
-    if (options.has("filters")) {
-      const auto& filtersAny = options.get("filters");
-      if (filtersAny.type != JSON::Type::Array) {
-        assignTypeError(error, "filters must be an array");
-        return false;
-      }
-      const auto& filters = filtersAny.as<JSON::Array>();
-      for (size_t idx = 0; idx < filters.size(); ++idx) {
-        const auto& entry = filters[idx];
-        if (entry.type != JSON::Type::Object) continue;
-        const auto& obj = entry.as<JSON::Object>();
-        DeviceFilter filter;
-
-        if (obj.has("services") && obj.get("services").type == JSON::Type::Array) {
-          const auto& services = obj.get("services").as<JSON::Array>();
-          for (size_t s = 0; s < services.size(); ++s) {
-            String uuid;
-            if (parseUUIDEntry(services[s], uuid)) {
-              filter.services.push_back(std::move(uuid));
-            }
-          }
-        }
-
-        if (obj.has("name") && obj.get("name").type == JSON::Type::String) {
-          filter.name = obj.get("name").str();
-          filter.hasName = true;
-        }
-
-        if (obj.has("namePrefix") && obj.get("namePrefix").type == JSON::Type::String) {
-          filter.namePrefix = obj.get("namePrefix").str();
-          filter.hasNamePrefix = true;
-        }
-
-        if (obj.has("manufacturerData") && obj.get("manufacturerData").type == JSON::Type::Array) {
-          const auto& mArr = obj.get("manufacturerData").as<JSON::Array>();
-          for (size_t m = 0; m < mArr.size(); ++m) {
-            const auto& mf = mArr[m];
-            if (mf.type != JSON::Type::Object) continue;
-            const auto& mo = mf.as<JSON::Object>();
-            if (!mo.has("companyIdentifier")) continue;
-            ManufacturerDataFilter md;
-            try {
-              const auto& cid = mo.get("companyIdentifier");
-              if (cid.type == JSON::Type::Number) {
-                md.companyId = (uint16_t) cid.as<JSON::Number>().value();
-              } else {
-                md.companyId = (uint16_t) std::stoi(cid.str());
-              }
-            } catch (...) {
-              continue;
-            }
-
-            if (mo.has("dataPrefix") && mo.get("dataPrefix").type == JSON::Type::Array) {
-              const auto& prefix = mo.get("dataPrefix").as<JSON::Array>();
-              for (size_t p = 0; p < prefix.size(); ++p) {
-                try {
-                  int value = (prefix[p].type == JSON::Type::Number)
-                    ? (int) prefix[p].as<JSON::Number>().value()
-                    : std::stoi(prefix[p].str());
-                  if (value < 0) value = 0;
-                  if (value > 255) value = 255;
-                  md.dataPrefix.push_back((uint8_t) value);
-                } catch (...) {
-                  md.dataPrefix.clear();
-                  break;
-                }
-              }
-              if (!md.dataPrefix.empty()) md.hasDataPrefix = true;
-            }
-
-            if (mo.has("dataMask") && mo.get("dataMask").type == JSON::Type::Array) {
-              const auto& mask = mo.get("dataMask").as<JSON::Array>();
-              for (size_t p = 0; p < mask.size(); ++p) {
-                try {
-                  int value = (mask[p].type == JSON::Type::Number)
-                    ? (int) mask[p].as<JSON::Number>().value()
-                    : std::stoi(mask[p].str());
-                  if (value < 0) value = 0;
-                  if (value > 255) value = 255;
-                  md.dataMask.push_back((uint8_t) value);
-                } catch (...) {
-                  md.dataMask.clear();
-                  break;
-                }
-              }
-              if (!md.dataMask.empty()) md.hasDataMask = true;
-            }
-
-            filter.manufacturerData.push_back(std::move(md));
-          }
-        }
-
-        out.filters.push_back(std::move(filter));
-      }
-    }
-
-    if ((out.acceptAllDevices && !out.filters.empty())) {
-      assignTypeError(error, "acceptAllDevices cannot be used with filters");
-      return false;
-    }
-
-    if (!out.acceptAllDevices && out.filters.empty()) {
-      assignTypeError(error, "filters required when acceptAllDevices is false");
-      return false;
-    }
-
     return true;
   }
 
-  static bool nameMatches (const String& needle, const String& haystack) {
-    if (needle.empty()) return true;
-    const auto n = toLowerCase(needle);
-    const auto h = toLowerCase(haystack);
-    return n == h;
+  bool Bluetooth::filterMatches (const DeviceFilter& filter, const String& name, const Vector<String>& services,
+    const Map<uint16_t, Vector<uint8_t>>& manufacturer, ParsedRequestDeviceOptions::ServiceMatchMode mode,
+    const Map<String, Vector<uint8_t>>& serviceData) {
+    if ((filter.hasName && filter.name != name) || (filter.hasNamePrefix && !name.starts_with(filter.namePrefix))) return false;
+    const auto hasService = [&](const String& uuid) { return std::find(services.begin(), services.end(), uuid) != services.end(); };
+    const bool servicesMatch = filter.services.empty() || (mode == ParsedRequestDeviceOptions::ServiceMatchMode::Any
+      ? std::any_of(filter.services.begin(), filter.services.end(), hasService)
+      : std::all_of(filter.services.begin(), filter.services.end(), hasService));
+    return servicesMatch && matchData(filter.manufacturerData, manufacturer) && matchData(filter.serviceData, serviceData);
   }
 
-  static bool prefixMatches (const String& prefix, const String& value) {
-    if (prefix.empty()) return true;
-    const auto p = toLowerCase(prefix);
-    const auto v = toLowerCase(value);
-    return v.rfind(p, 0) == 0;
+  bool Bluetooth::anyFilterMatches (const ParsedRequestDeviceOptions& options, const String& name, const Vector<String>& services,
+    const Map<uint16_t, Vector<uint8_t>>& manufacturer, const Map<String, Vector<uint8_t>>& serviceData) {
+    const auto matches = [&](const DeviceFilter& filter) {
+      return filterMatches(filter, name, services, manufacturer, options.servicesMatch, serviceData);
+    };
+    return (options.acceptAllDevices || std::any_of(options.filters.begin(), options.filters.end(), matches)) &&
+      std::none_of(options.exclusions.begin(), options.exclusions.end(), matches);
   }
 
-  bool Bluetooth::filterMatches (
-    const DeviceFilter& filter,
-    const String& name,
-    const Vector<String>& services,
-    const Map<uint16_t, Vector<uint8_t>>& manufacturerData,
-    ParsedRequestDeviceOptions::ServiceMatchMode serviceMatchMode
-  ) {
-    if (filter.hasName && !nameMatches(filter.name, name)) {
-      return false;
-    }
-
-    if (filter.hasNamePrefix && !prefixMatches(filter.namePrefix, name)) {
-      return false;
-    }
-
-    if (!filter.services.empty()) {
-      if (serviceMatchMode == ParsedRequestDeviceOptions::ServiceMatchMode::All) {
-        for (const auto& required : filter.services) {
-          bool present = false;
-          for (const auto& deviceSvc : services) {
-            if (toLowerCase(deviceSvc) == toLowerCase(required)) {
-              present = true;
-              break;
-            }
-          }
-          if (!present) return false;
-        }
-      } else {
-        bool anyPresent = false;
-        for (const auto& required : filter.services) {
-          for (const auto& deviceSvc : services) {
-            if (toLowerCase(deviceSvc) == toLowerCase(required)) {
-              anyPresent = true;
-              break;
-            }
-          }
-          if (anyPresent) break;
-        }
-        if (!anyPresent) return false;
-      }
-    }
-
-    if (!filter.manufacturerData.empty()) {
-      bool anyMatch = false;
-      for (const auto& md : filter.manufacturerData) {
-        if (!manufacturerData.contains(md.companyId)) continue;
-        const auto& data = manufacturerData.at(md.companyId);
-        if (!md.hasDataPrefix) {
-          anyMatch = true;
-          break;
-        }
-        if (data.size() < md.dataPrefix.size()) continue;
-        bool matched = true;
-        for (size_t i = 0; i < md.dataPrefix.size(); ++i) {
-          const auto mask = md.hasDataMask && i < md.dataMask.size() ? md.dataMask[i] : 0xFFu;
-          if ((data[i] & mask) != (md.dataPrefix[i] & mask)) {
-            matched = false;
-            break;
-          }
-        }
-        if (matched) {
-          anyMatch = true;
-          break;
-        }
-      }
-      if (!anyMatch) return false;
-    }
-
-    return true;
+  void Bluetooth::dispatchBackend (Function<void()> work) {
+#if ORO_RUNTIME_PLATFORM_LINUX && !ORO_RUNTIME_PLATFORM_ANDROID
+    queue.push(work);
+#elif ORO_RUNTIME_PLATFORM_APPLE
+    dispatcher.dispatch(work);
+#else
+    loop.dispatch(work);
+#endif
   }
 
-  bool Bluetooth::anyFilterMatches (
-    const ParsedRequestDeviceOptions& options,
-    const String& name,
-    const Vector<String>& services,
-    const Map<uint16_t, Vector<uint8_t>>& manufacturerData
-  ) {
-    if (options.acceptAllDevices) return true;
-    for (const auto& filter : options.filters) {
-      if (filterMatches(filter, name, services, manufacturerData, options.servicesMatch)) {
-        return true;
+  void Bluetooth::getAvailability (const String& seq, const Callback cb) {
+    dispatchBackend([=, this]() {
+      if (enabled) {
+        if (auto* platform = ensureBackend(this)) return platform->getAvailability(seq, cb);
       }
-    }
-    return false;
-  }
-
-  void Bluetooth::getAvailability (const String& seq, const Callback cb) const {
-    this->loop.dispatch([=, this]() {
-      debug("[bluetooth] getAvailability requested seq=%s", seq.c_str());
-      if (auto* self = const_cast<Bluetooth*>(this)) {
-        if (!self->enabled) { cb(seq, NotSupported(), QueuedResponse{}); return; }
-      }
-      // Dispatch to backend if present
-      if (auto* be = ensureBackend(const_cast<Bluetooth*>(this))) {
-        debug("[bluetooth] forwarding getAvailability to backend");
-        return be->getAvailability(seq, cb);
-      }
-
-      struct StubBackend : Backend {
-        void getAvailability(const String& seq, const core::Service::Callback cb) const override {
-          debug("[bluetooth] stub backend getAvailability returning false");
-          JSON::Object json = JSON::Object::Entries {{"data", JSON::Object::Entries {{"available", false}}}};
-          cb(seq, json, QueuedResponse{});
-        }
-        void getDevices(const String& seq, const core::Service::Callback cb) override {
-          debug("[bluetooth] stub backend getDevices returning []");
-          JSON::Object json = JSON::Object::Entries {{"data", JSON::Object::Entries {{"devices", JSON::Array {}}}}};
-          cb(seq, json, QueuedResponse{});
-        }
-        void requestDevice(const String&, const JSON::Any&, const core::Service::Callback cb) override { cb("", NotSupported(), QueuedResponse{}); }
-        void gattConnect(const String&, const DeviceID&, const core::Service::Callback cb) override { cb("", NotSupported(), QueuedResponse{}); }
-        void gattDisconnect(const String&, const DeviceID&, const core::Service::Callback cb) override { cb("", NotSupported(), QueuedResponse{}); }
-        void gattGetPrimaryService(const String&, const DeviceID&, const String&, const core::Service::Callback cb) override { cb("", NotSupported(), QueuedResponse{}); }
-        void gattGetPrimaryServices(const String&, const DeviceID&, const String&, const core::Service::Callback cb) override { cb("", NotSupported(), QueuedResponse{}); }
-        void serviceGetCharacteristic(const String&, const DeviceID&, const String&, const String&, const core::Service::Callback cb) override { cb("", NotSupported(), QueuedResponse{}); }
-        void serviceGetCharacteristics(const String&, const DeviceID&, const String&, const String&, const core::Service::Callback cb) override { cb("", NotSupported(), QueuedResponse{}); }
-        void characteristicReadValue(const String&, const DeviceID&, const String&, const String&, const core::Service::Callback cb) override { cb("", NotSupported(), QueuedResponse{}); }
-        void characteristicWriteValue(const String&, const DeviceID&, const String&, const String&, const bytes::Buffer&, const core::Service::Callback cb) override { cb("", NotSupported(), QueuedResponse{}); }
-        void characteristicStartNotifications(const String&, const DeviceID&, const String&, const String&, const core::Service::Callback cb) override { cb("", NotSupported(), QueuedResponse{}); }
-        void characteristicStopNotifications(const String&, const DeviceID&, const String&, const String&, const core::Service::Callback cb) override { cb("", NotSupported(), QueuedResponse{}); }
-        void chooseDevice(const String&, const DeviceID&, const core::Service::Callback cb) override { cb("", NotSupported(), QueuedResponse{}); }
-        void cancelRequest(const String& seq, const core::Service::Callback cb) override { cb(seq, JSON::Object::Entries {{"err", JSON::Object::Entries {{"type", "AbortError"}, {"message", "Cancelled"}}}}, QueuedResponse{}); }
-        void deviceWatchAdvertisements(const String&, const DeviceID&, const core::Service::Callback cb) override { cb("", NotSupported(), QueuedResponse{}); }
-        void deviceForget(const String&, const DeviceID&, const core::Service::Callback cb) override { cb("", NotSupported(), QueuedResponse{}); }
-        void restartDiscovery(const String&, const core::Service::Callback cb) override { cb("", NotSupported(), QueuedResponse{}); }
-      };
-      static StubBackend stub;
-      stub.getAvailability(seq, cb);
+      cb(seq, JSON::Object::Entries{{"data", JSON::Object::Entries{{"available", false}}}}, {});
     });
   }
 
-  void Bluetooth::getDevices (const String& seq, const Callback cb) {
-    this->loop.dispatch([=, this]() {
-      if (auto* be = ensureBackend(this)) {
-        return be->getDevices(seq, cb);
+  void Bluetooth::Backend::reportAvailability (Bluetooth& service, bool available) {
+    Vector<AvailabilityObserver> listeners;
+    {
+      Lock lock(availabilityMutex);
+      for (const auto& entry : availabilityObservers) listeners.push_back(entry.second);
+    }
+    for (const auto& observer : listeners) {
+      service.dispatcher.dispatch([&service, observer, available] {
+        auto* runtime = service.context.getRuntime();
+        const auto window = runtime->windowManager.getWindow(observer.client.window);
+        if (!window || !window->bridge || !runtime->hasPermission("bluetooth")) return;
+        window->bridge->emitToDocument(observer.client.document, "bluetooth.availability", JSON::Object::Entries{
+          {"observer", observer.id}, {"available", available}
+        });
+      });
+    }
+  }
+
+  void Bluetooth::observeAvailability (const Client& client, const String& id, bool observe, Callback cb) {
+    dispatchBackend([=, this] {
+      auto* platform = observe && enabled ? ensureBackend(this) : backend.get();
+      bool supported = false;
+      if (platform) {
+        Lock lock(platform->availabilityMutex);
+        auto& observers = platform->availabilityObservers;
+        if (observe) {
+          supported = !observers.empty() || platform->setAvailabilityEventsEnabled(true);
+          if (supported) observers.insert_or_assign(client.document, Backend::AvailabilityObserver{client, id});
+        } else if (auto it = observers.find(client.document); it != observers.end() && it->second.id == id) {
+          observers.erase(it);
+          if (observers.empty()) platform->setAvailabilityEventsEnabled(false);
+        }
       }
-      JSON::Object json = JSON::Object::Entries {{"data", JSON::Object::Entries {{"devices", JSON::Array {}}}}};
-      cb(seq, json, QueuedResponse{});
+      cb("", JSON::Object::Entries{{"data", JSON::Object::Entries{{"notifications", supported}}}}, {});
     });
   }
 
-  void Bluetooth::restartDiscovery (const String& seq, const Callback cb) {
-    this->loop.dispatch([=, this]() {
-      if (auto* be = ensureBackend(this)) {
-        return be->restartDiscovery(seq, cb);
+  void Bluetooth::removeAvailabilityObserver (uint64_t document) {
+    dispatchBackend([this, document] {
+      if (!backend) return;
+      Lock lock(backend->availabilityMutex);
+      if (backend->availabilityObservers.erase(document) && backend->availabilityObservers.empty()) {
+        backend->setAvailabilityEventsEnabled(false);
       }
-      cb(seq, NotSupported(), QueuedResponse{});
     });
   }
 
-  void Bluetooth::requestDevice (const String& seq, const JSON::Any& options, const Callback cb) {
-    this->loop.dispatch([=, this]() {
-      if (!this->context.getRuntime()->hasPermission("bluetooth")) {
-        JSON::Object json = JSON::Object::Entries {{
-          "err", JSON::Object::Entries {{
-            {"type", "NotAllowedError"},
-            {"message", "Bluetooth permission is disabled by runtime configuration"}
-          }}
-        }};
-        return cb(seq, json, QueuedResponse{});
+  void Bluetooth::nextScan () {
+    Scan scan;
+    {
+      Lock lock(accessMutex);
+      if (activeScan || waiting.empty()) return;
+      activeScan = std::move(waiting.front());
+      waiting.pop_front();
+      scan = *activeScan;
+    }
+    auto* runtime = context.getRuntime();
+    const auto window = runtime->windowManager.getWindow(scan.client.window);
+    if (!runtime->hasPermission("bluetooth") || !window || !window->bridge ||
+        window->bridge->hardwareOrigin(scan.client.document) != scan.client.origin) {
+      return settleScan(scan.key, JSON::Object::Entries{{"err", JSON::Object::Entries{
+        {"type", "AbortError"}, {"message", "Requesting document changed"}
+      }}});
+    }
+    dispatchBackend([this, scan] {
+      if (enabled) {
+        if (auto* be = ensureBackend(this)) {
+          return be->requestDevice(scan.key, scan.options, [this, key = scan.key](auto, auto result, auto) {
+            loop.dispatch([this, key, result] { finishScan(key, result); });
+          });
+        }
       }
-      if (auto* be = ensureBackend(this)) {
-        return be->requestDevice(seq, options, cb);
-      }
-      cb(seq, NotSupported(), QueuedResponse{});
+      loop.dispatch([this, key = scan.key] { settleScan(key, NotSupported()); });
     });
   }
 
   void Bluetooth::gattConnect (const String& seq, const DeviceID& deviceId, const Callback cb) {
-    this->loop.dispatch([=, this]() {
+    dispatchBackend([=, this]() {
       if (auto* be = ensureBackend(this)) return be->gattConnect(seq, deviceId, cb);
       cb(seq, NotSupported(), QueuedResponse{});
     });
   }
 
   void Bluetooth::gattDisconnect (const String& seq, const DeviceID& deviceId, const Callback cb) {
-    this->loop.dispatch([=, this]() {
+    dispatchBackend([=, this]() {
       if (auto* be = ensureBackend(this)) return be->gattDisconnect(seq, deviceId, cb);
       cb(seq, NotSupported(), QueuedResponse{});
     });
   }
 
-  void Bluetooth::gattGetPrimaryService (const String& seq, const DeviceID& deviceId, const String& service, const Callback cb) {
-    this->loop.dispatch([=, this]() {
-      if (auto* be = ensureBackend(this)) return be->gattGetPrimaryService(seq, deviceId, service, cb);
-      cb(seq, NotSupported(), QueuedResponse{});
-    });
-  }
-
   void Bluetooth::gattGetPrimaryServices (const String& seq, const DeviceID& deviceId, const String& service, const Callback cb) {
-    this->loop.dispatch([=, this]() {
+    dispatchBackend([=, this]() {
       if (auto* be = ensureBackend(this)) return be->gattGetPrimaryServices(seq, deviceId, service, cb);
       cb(seq, NotSupported(), QueuedResponse{});
     });
   }
 
-  void Bluetooth::serviceGetCharacteristic (const String& seq, const DeviceID& deviceId, const String& service, const String& characteristic, const Callback cb) {
-    this->loop.dispatch([=, this]() {
-      if (auto* be = ensureBackend(this)) return be->serviceGetCharacteristic(seq, deviceId, service, characteristic, cb);
-      cb(seq, NotSupported(), QueuedResponse{});
-    });
-  }
-
   void Bluetooth::serviceGetCharacteristics (const String& seq, const DeviceID& deviceId, const String& service, const String& characteristic, const Callback cb) {
-    this->loop.dispatch([=, this]() {
+    dispatchBackend([=, this]() {
       if (auto* be = ensureBackend(this)) return be->serviceGetCharacteristics(seq, deviceId, service, characteristic, cb);
       cb(seq, NotSupported(), QueuedResponse{});
     });
   }
 
   void Bluetooth::characteristicReadValue (const String& seq, const DeviceID& deviceId, const String& service, const String& characteristic, const Callback cb) {
-    this->loop.dispatch([=, this]() {
+    dispatchBackend([=, this]() {
       if (auto* be = ensureBackend(this)) return be->characteristicReadValue(seq, deviceId, service, characteristic, cb);
       cb(seq, NotSupported(), QueuedResponse{});
     });
   }
 
-  void Bluetooth::characteristicWriteValue (const String& seq, const DeviceID& deviceId, const String& service, const String& characteristic, const bytes::Buffer& value, const Callback cb) {
-    this->loop.dispatch([=, this]() {
-      if (auto* be = ensureBackend(this)) return be->characteristicWriteValue(seq, deviceId, service, characteristic, value, cb);
+  void Bluetooth::characteristicWriteValue (const String& seq, const DeviceID& deviceId, const String& service, const String& characteristic, const bytes::Buffer& value, bool withoutResponse, const Callback cb) {
+    dispatchBackend([=, this]() {
+      if (auto* be = ensureBackend(this)) return be->characteristicWriteValue(seq, deviceId, service, characteristic, value, withoutResponse, cb);
       cb(seq, NotSupported(), QueuedResponse{});
     });
   }
 
   void Bluetooth::characteristicStartNotifications (const String& seq, const DeviceID& deviceId, const String& service, const String& characteristic, const Callback cb) {
-    this->loop.dispatch([=, this]() {
+    dispatchBackend([=, this]() {
       if (auto* be = ensureBackend(this)) return be->characteristicStartNotifications(seq, deviceId, service, characteristic, cb);
       cb(seq, NotSupported(), QueuedResponse{});
     });
   }
 
   void Bluetooth::characteristicStopNotifications (const String& seq, const DeviceID& deviceId, const String& service, const String& characteristic, const Callback cb) {
-    this->loop.dispatch([=, this]() {
+    dispatchBackend([=, this]() {
       if (auto* be = ensureBackend(this)) return be->characteristicStopNotifications(seq, deviceId, service, characteristic, cb);
       cb(seq, NotSupported(), QueuedResponse{});
     });
   }
 
-  void Bluetooth::chooseDevice (const String& seq, const DeviceID& deviceId, const Callback cb) {
-    this->loop.dispatch([=, this]() {
-      if (auto* be = ensureBackend(this)) return be->chooseDevice(seq, deviceId, cb);
-      cb(seq, NotSupported(), QueuedResponse{});
-    });
-  }
-
   void Bluetooth::cancelRequest (const String& seq, const Callback cb) {
-    this->loop.dispatch([=, this]() {
+    dispatchBackend([=, this]() {
       if (auto* be = ensureBackend(this)) return be->cancelRequest(seq, cb);
       cb(seq, JSON::Object::Entries {{"err", JSON::Object::Entries {{"type", "AbortError"}, {"message", "Cancelled"}}}}, QueuedResponse{});
     });
   }
 
-  void Bluetooth::deviceWatchAdvertisements (const String& seq, const DeviceID& deviceId, const Callback cb) {
-    this->loop.dispatch([=, this]() {
-      if (auto* be = ensureBackend(this)) return be->deviceWatchAdvertisements(seq, deviceId, cb);
-      cb(seq, NotSupported(), QueuedResponse{});
+  void Bluetooth::attribute (const String& seq, const AttributeRequest& request, Callback cb) {
+    dispatchBackend([=, this] {
+      if (auto* be = ensureBackend(this)) return be->attribute(seq, request, cb);
+      cb(seq, NotSupported(), {});
     });
   }
 
-  void Bluetooth::deviceForget (const String& seq, const DeviceID& deviceId, const Callback cb) {
-    this->loop.dispatch([=, this]() {
-      if (auto* be = ensureBackend(this)) return be->deviceForget(seq, deviceId, cb);
-      cb(seq, NotSupported(), QueuedResponse{});
-    });
-  }
-
-  uint64_t Bluetooth::addCharacteristicObserver(
-    const DeviceID& deviceId,
-    const ServiceID& serviceId,
-    const CharID& characteristicId,
-    Function<void(const JSON::Any&)> cb
-  ) {
-    Lock lock(this->observersMutex);
-    CharObserver obs;
-    obs.id = this->nextObserverId.fetch_add(1);
-    obs.deviceId = deviceId;
-    obs.serviceId = serviceId;
-    obs.characteristicId = characteristicId;
-    obs.callback = cb;
-    this->observers.push_back(std::move(obs));
-    return obs.id;
-  }
-
-  bool Bluetooth::removeCharacteristicObserver(uint64_t id) {
-    Lock lock(this->observersMutex);
-    auto it = std::remove_if(this->observers.begin(), this->observers.end(), [=](const CharObserver& o) { return o.id == id; });
-    const bool removed = it != this->observers.end();
-    if (removed) this->observers.erase(it, this->observers.end());
-    return removed;
-  }
-
-  // Remove all observers matching the given device/service/characteristic triple.
-  // Returns number of observers removed.
-  static inline bool triplesEqual(const Bluetooth::CharObserver& o, const Bluetooth::DeviceID& d, const Bluetooth::ServiceID& s, const Bluetooth::CharID& c) {
-    return o.deviceId == d && o.serviceId == s && o.characteristicId == c;
-  }
-
-  size_t Bluetooth::removeCharacteristicObserversFor(
-    const DeviceID& deviceId,
-    const ServiceID& serviceId,
-    const CharID& characteristicId
-  ) {
-    Lock lock(this->observersMutex);
-    const auto before = this->observers.size();
-    this->observers.erase(
-      std::remove_if(this->observers.begin(), this->observers.end(),
-        [&](const CharObserver& o) { return triplesEqual(o, deviceId, serviceId, characteristicId); }
-      ),
-      this->observers.end()
-    );
-    return before - this->observers.size();
-  }
-
-  void Bluetooth::notifyCharacteristicValue(
-    const DeviceID& deviceId,
-    const ServiceID& serviceId,
-    const CharID& characteristicId,
-    const bytes::Buffer& value
-  ) {
-    // Build event JSON once
-    JSON::Object event = JSON::Object::Entries {
-      {"deviceId", deviceId},
-      {"service", serviceId},
-      {"characteristic", characteristicId},
-      {"value", value.str(bytes::Buffer::Encoding::BASE64)},
-      {"encoding", "base64"}
-    };
-
-    // Copy to allow callbacks without holding the lock
-    Vector<Function<void(const JSON::Any&)>> callbacks;
+  void Bluetooth::watch (const Client& client, const Grant& grant, bool enable, Callback cb) {
+    const auto token = crypto::rand64();
     {
-      Lock lock(this->observersMutex);
-      for (const auto& o : this->observers) {
-        if (o.deviceId == deviceId && o.serviceId == serviceId && o.characteristicId == characteristicId) {
-          callbacks.push_back(o.callback);
+      Lock lock(accessMutex);
+      auto& subscribers = grants.at(client.origin).at(grant.id).watchers;
+      if (enable) subscribers[client.document] = {client, token};
+      else subscribers.erase(client.document);
+    }
+    if (!enable) {
+      stopUnusedWatch(grant.address);
+      return cb("", JSON::Object::Entries{{"data", JSON::Object{}}}, {});
+    }
+    dispatchBackend([=, this] {
+      auto done = [=, this](auto seq, JSON::Any result, auto body) {
+        loop.dispatch([=, this] {
+          if (result.isObject() && result.as<JSON::Object>().has("err")) {
+            Lock lock(accessMutex);
+            auto& devices = grants.at(client.origin);
+            if (devices.contains(grant.id)) {
+              auto& watchers = devices.at(grant.id).watchers;
+              auto it = watchers.find(client.document);
+              if (it != watchers.end() && it->second.token == token) watchers.erase(it);
+            }
+          }
+          cb(seq, result, body);
+        });
+      };
+      if (auto* be = ensureBackend(this)) return be->setAdvertisementWatch(grant.address, true, done);
+      done(String{}, NotSupported(), QueuedResponse{});
+    });
+  }
+
+  void Bluetooth::stopUnusedWatch (const String& address) {
+    {
+      Lock lock(accessMutex);
+      for (const auto& [origin, devices] : grants) {
+        for (const auto& [id, grant] : devices) {
+          if (grant.address == address && !grant.watchers.empty()) return;
         }
       }
     }
+    dispatchBackend([this, address] {
+      if (backend) backend->setAdvertisementWatch(address, false, [](auto, auto, auto) {});
+    });
+  }
 
-    for (const auto& cb : callbacks) {
-      // Deliver on loop thread; this function already called from backend on main/loop threads, but keep dispatch consistent
-      this->loop.dispatch([=]() { cb(event); });
-    }
+  void Bluetooth::watchEnded (const String& address) {
+    loop.dispatch([this, address] {
+      Lock lock(accessMutex);
+      for (auto& [origin, devices] : grants) {
+        for (auto& [id, grant] : devices) {
+          if (grant.address != address) continue;
+          for (const auto& [document, watch] : grant.watchers) emitEvent({watch.client, grant}, "bluetooth.watchended", {});
+          grant.watchers.clear();
+        }
+      }
+    });
+  }
+
+  void Bluetooth::advertisement (const Advertisement& adv) {
+    loop.dispatch([this, adv] {
+      Lock lock(accessMutex);
+      for (const auto& [origin, devices] : grants) {
+        for (const auto& [id, grant] : devices) {
+          if (grant.address != adv.address || grant.watchers.empty()) continue;
+          JSON::Array uuids, manufacturer, data;
+          for (const auto& uuid : adv.services) {
+            if (grant.services.contains(uuid) && !blocked(uuid)) uuids.push(uuid);
+          }
+          for (const auto& [uuid, value] : adv.serviceData) {
+            if (grant.services.contains(uuid) && !blocked(uuid)) {
+              data.push(JSON::Object::Entries{{"uuid", uuid}, {"data", bytes::encodeHexString(value)}});
+            }
+          }
+          for (const auto& [company, value] : adv.manufacturer) {
+            if (grant.manufacturers.contains(company) && !(company == 0x4c && !value.empty() && value[0] == 2)) {
+              manufacturer.push(JSON::Object::Entries{{"company", company}, {"data", bytes::encodeHexString(value)}});
+            }
+          }
+          JSON::Object detail = JSON::Object::Entries{{"services", uuids}, {"serviceData", data}, {"manufacturerData", manufacturer}};
+          if (!adv.name.empty()) detail.set("name", adv.name);
+          if (adv.rssi) detail.set("rssi", *adv.rssi);
+          if (adv.txPower) detail.set("txPower", *adv.txPower);
+          if (adv.appearance) detail.set("appearance", *adv.appearance);
+          for (const auto& [document, watch] : grant.watchers) emitEvent({watch.client, grant}, "bluetooth.advertisementreceived", detail);
+        }
+      }
+    });
   }
 }

@@ -1,50 +1,25 @@
-# Web Bluetooth Runtime Status
+# Web Bluetooth in Oro
 
-This document tracks the current implementation status for Web Bluetooth in the native runtime. Use it as a hand‑off to resume work in a new session.
+Oro provides a Web Bluetooth fallback for the committed application document and its policy-enabled same-origin frames, including packaged HTML, `about:blank` and `srcdoc`. An engine that already exposes Web Bluetooth keeps its own implementation. The Oro fallback uses a native device chooser, per-application device grants and the platform BLE central APIs.
 
-## Cross-cutting
+The fallback covers GATT discovery and data transfer, advertisement watching, Bluetooth permission queries, availability and GATT events. The native chooser identifies the requesting origin. Android uses the WebView’s private message channel for frame authentication. When the WebView omits that channel in an initial empty document, its same-origin owner manages a separate session for the child. Normal application navigation reports `referringDevice` as `null`.
 
-- `WebBluetooth::parseRequestDeviceOptions` centralises spec validation (acceptAllDevices vs filters, optionalServices, manufacturerData masks) and reuses a single matcher for all backends.
-- Router/bridge keep notification observers per-window with ref counts so repeated `startNotifications()` calls do not duplicate events. Observers are dropped automatically when a bridge is destroyed.
-- The JS scaffold now de-dupes chooser rows and live-updates RSSI/name while a scan is active.
+Cross-origin delegation is unsupported by the Oro fallback on the tested stock WebKitGTK and Android WebView. Applications using the fallback can call Web Bluetooth in the packaged document or an eligible same-origin iframe. Qualifying a new platform version for cross-origin use requires the stock WebView to enforce the child's Bluetooth policy itself or expose enough public information for Oro to enforce it for that document and its ancestors.
 
-## Platform snapshot
+### Using Bluetooth alongside external content
 
-- **Apple (CoreBluetooth)**
-  - Filters run through the shared matcher before presenting devices; advertisement manufacturer data is normalised for matching.
-  - Chooser dedupe is driven by peripheral UUIDs. Timeout uses `options.timeoutMs`, `web_bluetooth_timeout_ms`, or defaults to 12s.
+The device-check app opens its packaged Bluetooth controls from its normal `index.html`. When the user clicks **Choose device**, the chooser identifies the app’s origin and the controls own the GATT connection. With no external URL configured, the controls fill the window. [App entry point](../test/fixtures/web-bluetooth/app/index.html)
 
-- **Android (Kotlin + JNI + GATT)**
-  - Scanner forwards advertised service UUIDs; native backend filters locally via the shared matcher and caches name/RSSI/service info for chooser resolution.
-  - RequestDevice builds ScanFilters from the union of requested service UUIDs. Notifications, reads, and writes were already implemented.
-  - On API 31+, checks `android.permission.BLUETOOTH_SCAN`/`BLUETOOTH_CONNECT` before scanning and triggers a runtime prompt when missing; returns `NotAllowedError` until granted.
+To display a site beside the controls, set its URL and navigation allowlist in the device-check project's `oro.toml`. Replace the example origin with the site you embed.
 
-- **Windows (classic + dynamic GATT)**
-  - Classic radio enumeration still backs `requestDevice`; name/namePrefix filters now use the shared matcher data.
-  - BLE GATT plumbing exists (BluetoothAPIs.dll) but discovery is limited to remembered devices; no manufacturer/service filtering yet.
+```toml
+[device_check]
+external_url = "https://content.example/"
 
-- **Linux (BlueZ / D‑Bus)**
-  - Discovery filter + matcher migrated to the shared helpers (services, names, prefixes, manufacturerData masks).
-  - `requestDevice` emits chooser events only when the matcher passes; MAC-level dedupe remains in place.
-  - GATT connect/discovery/read/write/notify already implemented; timeout/cancel flow unchanged (default 15s).
+[webview.navigator]
+policies_allowed = "https://content.example/*"
+```
 
-- **Tests**
-  - `test/src/bluetooth/web-bluetooth.test.js` exercises JS option validation (including `servicesMatch`) and chooser cancellation logic. Platform E2E/device tests remain manual for now.
+The app loads that site in a sandboxed sibling iframe with `allow="bluetooth 'none'"`. A third-party page that requires its own Bluetooth API still needs native cross-origin delegation. The loopback launcher exercises the same app with a local site. [Runnable example](../test/fixtures/web-bluetooth/delegation/host.mjs)
 
-## Configuration quick reference
-
-- `options.timeoutMs` or `[userConfig] web_bluetooth_timeout_ms` (number string) controls discovery timeout (default 15000ms on Linux, 12s on Apple fallback).
-- `options.servicesMatch`: `'all'` (default) requires every service listed in a filter; `'any'` allows a match when any service is present. A userConfig override (`web_bluetooth_services_match=all|any`) sets the default mode for requests that omit the option.
-- Linux-specific tuning: `web_bluetooth_emit_interval_ms` (default 1000) throttles repeated `devicefound` emissions, `web_bluetooth_emit_rssi_delta` (default 4) sets the RSSI delta required to emit early.
-
-## Next steps / open items
-
-1. Windows: switch requestDevice to WinRT BLE enumeration, honour service/manufacturer filters, and wire notifications to the shared matcher.
-2. Android: add MTU negotiation, improve read/write data paths (zero-copy), audit JNI/loop hand-offs, and document the BLE permission flow.
-3. Tests: add integration coverage for filter permutations and repeated notification subscriptions; document chooser override hooks for apps; automate chooser interaction for CI.
-4. Configuration: surface per-platform timeout defaults and user-config overrides; ensure Linux notification backpressure can be tuned.
-
-## Notes
-
-- Manufacturer data matching uses optional masks when provided (shared helper); Linux obtains bytes from Device1 `ManufacturerData`, and Android now forwards manufacturer payload bytes through JNI so the shared matcher can evaluate masks there as well.
-- All chooser events continue to emit on the runtime dispatcher to keep window interaction thread-safe.
+See the [implementation status](bluetooth/STATUS.md) for platform differences and the [qualification plan](bluetooth/PLAN.md) for the steps to verify a release.

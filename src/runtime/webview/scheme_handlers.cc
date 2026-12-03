@@ -1853,13 +1853,6 @@ namespace oro::runtime::webview {
       client(request->client),
       id(request->id),
       tracer("webview::SchemeHandlers::Response") {
-    const auto defaultHeaders = split(
-      this->request->handlers->bridge.userConfig.contains("webview_headers")
-        ? this->request->handlers->bridge.userConfig.at("webview_headers")
-        : "",
-      '\n'
-    );
-
     if (isDebugEnabled()) {
       this->setHeader("cache-control", "no-cache");
     }
@@ -1926,9 +1919,8 @@ namespace oro::runtime::webview {
       this->setHeader("allow", "GET, POST, PATCH, PUT, DELETE, HEAD");
     }
 
-    for (const auto& entry : defaultHeaders) {
-      const auto parts = split(trim(entry), ':');
-      this->setHeader(parts[0], parts[1]);
+    if (userConfig.contains("webview_headers")) {
+      this->setHeaders(Headers(userConfig.at("webview_headers")));
     }
   }
 

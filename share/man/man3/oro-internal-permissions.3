@@ -43,11 +43,20 @@ Documented method exposed by this module.
 .br
 \fIreadonly import('./usb\-web.js').USBDevice[]\fR
 .TP
+\fBBluetoothPermissionResult (extends PermissionStatus)\fR
+The matching device grants and permission state for a Bluetooth descriptor.
+.TP
+\fBdevices()\fR
+Documented method exposed by this module.
+\fBReturns:\fR
+.br
+\fIreadonly import('./bluetooth\-web.js').BluetoothDevice[]\fR
+.TP
 \fBquery(descriptor, options)\fR
 Query for a permission status. The Android\-only `local\-network` permission reports access to LAN hosts. On Android versions or app targets below API 37 it is already granted.
 \fBParameters:\fR
 .br
-\fIdescriptor\fR (PermissionDescriptor; required)
+\fIdescriptor\fR (PermissionDescriptor \\| import('./bluetooth\-web.js').BluetoothPermissionDescriptor; required)
 .br
 \fIoptions\fR (object; optional)
 .br

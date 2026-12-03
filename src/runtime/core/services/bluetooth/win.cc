@@ -45,6 +45,10 @@ namespace {
 
   struct GattFns {
     HMODULE mod = nullptr;
+    decltype(&BluetoothGATTGetIncludedServices) GetIncludedServices = nullptr;
+    decltype(&BluetoothGATTGetDescriptors) GetDescriptors = nullptr;
+    decltype(&BluetoothGATTGetDescriptorValue) ReadDescriptor = nullptr;
+    decltype(&BluetoothGATTSetDescriptorValue) WriteDescriptor = nullptr;
     decltype(&BluetoothGATTGetServices) GetServices = nullptr;
     decltype(&BluetoothGATTGetCharacteristics) GetCharacteristics = nullptr;
     decltype(&BluetoothGATTGetCharacteristicValue) ReadCharacteristicValue = nullptr;
@@ -58,6 +62,10 @@ namespace {
     if (!fns.mod) {
       fns.mod = LoadLibraryA("BluetoothAPIs.dll");
       if (fns.mod) {
+        fns.GetIncludedServices = reinterpret_cast<decltype(fns.GetIncludedServices)>(GetProcAddress(fns.mod, "BluetoothGATTGetIncludedServices"));
+        fns.GetDescriptors = reinterpret_cast<decltype(fns.GetDescriptors)>(GetProcAddress(fns.mod, "BluetoothGATTGetDescriptors"));
+        fns.ReadDescriptor = reinterpret_cast<decltype(fns.ReadDescriptor)>(GetProcAddress(fns.mod, "BluetoothGATTGetDescriptorValue"));
+        fns.WriteDescriptor = reinterpret_cast<decltype(fns.WriteDescriptor)>(GetProcAddress(fns.mod, "BluetoothGATTSetDescriptorValue"));
         fns.GetServices = reinterpret_cast<decltype(fns.GetServices)>(GetProcAddress(fns.mod, "BluetoothGATTGetServices"));
         fns.GetCharacteristics = reinterpret_cast<decltype(fns.GetCharacteristics)>(GetProcAddress(fns.mod, "BluetoothGATTGetCharacteristics"));
         fns.ReadCharacteristicValue = reinterpret_cast<decltype(fns.ReadCharacteristicValue)>(GetProcAddress(fns.mod, "BluetoothGATTGetCharacteristicValue"));
@@ -100,90 +108,6 @@ namespace {
   static inline std::string bthLeUuidToString(const BTH_LE_UUID& uuid) {
     return guidToString(bthLeUuidToGuid(uuid));
   }
-
-  static inline bool bthLeUuidEqualsGuid(const BTH_LE_UUID& uuid, const GUID& guid) {
-    const auto expanded = bthLeUuidToGuid(uuid);
-    return std::memcmp(&expanded, &guid, sizeof(GUID)) == 0;
-  }
-
-  static inline bool parseHex(
-    const std::string& input,
-    size_t offset,
-    size_t length,
-    uint32_t& output
-  ) {
-    output = 0;
-    if (offset + length > input.size()) {
-      return false;
-    }
-
-    for (size_t i = offset; i < offset + length; ++i) {
-      const auto c = input[i];
-      uint32_t value = 0;
-      if (c >= '0' && c <= '9') {
-        value = static_cast<uint32_t>(c - '0');
-      } else if (c >= 'a' && c <= 'f') {
-        value = static_cast<uint32_t>(10 + c - 'a');
-      } else if (c >= 'A' && c <= 'F') {
-        value = static_cast<uint32_t>(10 + c - 'A');
-      } else {
-        return false;
-      }
-      output = (output << 4) | value;
-    }
-    return true;
-  }
-
-  static inline bool parseGuid(const std::string& in, GUID& out) {
-    if (in.size() == 4) {
-      uint32_t shortId = 0;
-      if (!parseHex(in, 0, 4, shortId)) {
-        return false;
-      }
-      out = GUID {
-        static_cast<unsigned long>(shortId),
-        0x0000,
-        0x1000,
-        {0x80, 0x00, 0x00, 0x80, 0x5f, 0x9b, 0x34, 0xfb}
-      };
-      return true;
-    }
-
-    if (
-      in.size() != 36 ||
-      in[8] != '-' ||
-      in[13] != '-' ||
-      in[18] != '-' ||
-      in[23] != '-'
-    ) {
-      return false;
-    }
-
-    uint32_t segments[11] = {};
-    if (
-      !parseHex(in, 0, 8, segments[0]) ||
-      !parseHex(in, 9, 4, segments[1]) ||
-      !parseHex(in, 14, 4, segments[2]) ||
-      !parseHex(in, 19, 2, segments[3]) ||
-      !parseHex(in, 21, 2, segments[4]) ||
-      !parseHex(in, 24, 2, segments[5]) ||
-      !parseHex(in, 26, 2, segments[6]) ||
-      !parseHex(in, 28, 2, segments[7]) ||
-      !parseHex(in, 30, 2, segments[8]) ||
-      !parseHex(in, 32, 2, segments[9]) ||
-      !parseHex(in, 34, 2, segments[10])
-    ) {
-      return false;
-    }
-
-    out.Data1 = static_cast<unsigned long>(segments[0]);
-    out.Data2 = static_cast<unsigned short>(segments[1]);
-    out.Data3 = static_cast<unsigned short>(segments[2]);
-    for (size_t i = 0; i < 8; ++i) {
-      out.Data4[i] = static_cast<unsigned char>(segments[i + 3]);
-    }
-    return true;
-  }
 }
 
 using oro::runtime::core::services::Bluetooth;
@@ -209,37 +133,44 @@ namespace JSON = oro::runtime::JSON;
 namespace bytes = oro::runtime::bytes;
 namespace http = oro::runtime::http;
 
+using AdvertisementStoppedHandler = ABI::Windows::Foundation::ITypedEventHandler<
+  BluetoothLEAdvertisementWatcher*,
+  ABI::Windows::Devices::Bluetooth::Advertisement::BluetoothLEAdvertisementWatcherStoppedEventArgs*
+>;
+
 using AdvertisementReceivedHandler = ABI::Windows::Foundation::ITypedEventHandler<
   BluetoothLEAdvertisementWatcher*,
   BluetoothLEAdvertisementReceivedEventArgs*
 >;
 
 namespace {
+  static String instanceId (const BTH_LE_GATT_SERVICE& service) {
+    return Bluetooth::attributeId(bthLeUuidToString(service.ServiceUuid), std::to_string(service.AttributeHandle));
+  }
+
+  static String instanceId (const BTH_LE_GATT_CHARACTERISTIC& characteristic) {
+    return Bluetooth::attributeId(bthLeUuidToString(characteristic.CharacteristicUuid), std::to_string(characteristic.AttributeHandle));
+  }
+
   class WindowsBackend final : public Bluetooth::Backend {
     Bluetooth& svc;
     // Pending chooser state
     bool choosing = false;
+    std::set<String> watched;
+    Map<String, Map<String, BTH_LE_GATT_SERVICE>> includedServices;
     std::string pendingSeq;
     oro::runtime::core::Service::Callback pendingCb = nullptr;
     // Connected device handles by normalized deviceId
     std::unordered_map<std::string, HANDLE> connections;
     Bluetooth::ParsedRequestDeviceOptions requestFilters;
-    bool manufacturerFilterActive = false;
     bool watcherStarted = false;
     bool watcherHandlerRegistered = false;
     bool roInitializedByBackend = false;
     std::jthread discoveryTimeoutThread;
-    EventRegistrationToken watcherToken{};
+    EventRegistrationToken watcherToken{}, stoppedToken{};
+    bool stoppedHandlerRegistered = false;
     ComPtr<IBluetoothLEAdvertisementWatcher> watcher;
     ComPtr<AdvertisementReceivedHandler> watcherHandler;
-    std::unordered_set<std::string> watcherSeen;
-    struct DeviceInfo {
-      String name;
-      int rssi = 0;
-      Vector<String> services;
-      Map<uint16_t, Vector<uint8_t>> manufacturer;
-    };
-    std::unordered_map<std::string, DeviceInfo> discovered;
 
   public:
     WindowsBackend(Bluetooth& service) : svc(service) {}
@@ -337,13 +268,26 @@ namespace {
       }
       watcherHandlerRegistered = true;
 
-      watcherSeen.clear();
-      hr = watcher->Start();
+      auto stopped = Callback<AdvertisementStoppedHandler>(
+        [this](IBluetoothLEAdvertisementWatcher* sender, ABI::Windows::Devices::Bluetooth::Advertisement::IBluetoothLEAdvertisementWatcherStoppedEventArgs*) -> HRESULT {
+          ComPtr<IBluetoothLEAdvertisementWatcher> source(sender);
+          svc.loop.dispatch([this, source] {
+            if (watcher.Get() != source.Get()) return;
+            for (const auto& address : watched) svc.watchEnded(address);
+            watched.clear();
+            if (choosing) cancelRequest("", [](auto, auto, auto) {});
+            stopWatcher();
+          });
+          return S_OK;
+        }
+      );
+      hr = stopped ? watcher->add_Stopped(stopped.Get(), &stoppedToken) : E_OUTOFMEMORY;
+      if (SUCCEEDED(hr)) {
+        stoppedHandlerRegistered = true;
+        hr = watcher->Start();
+      }
       if (FAILED(hr)) {
-        watcher->remove_Received(watcherToken);
-        watcherHandlerRegistered = false;
-        watcherHandler.Reset();
-        watcher.Reset();
+        stopWatcher();
         return hr;
       }
       watcherStarted = true;
@@ -352,6 +296,10 @@ namespace {
 
     void stopWatcher() {
       if (!watcher) return;
+      if (stoppedHandlerRegistered) {
+        watcher->remove_Stopped(stoppedToken);
+        stoppedHandlerRegistered = false;
+      }
       if (watcherStarted) {
         watcher->Stop();
       }
@@ -362,8 +310,6 @@ namespace {
       watcherHandler.Reset();
       watcherStarted = false;
       watcherHandlerRegistered = false;
-      watcherSeen.clear();
-      manufacturerFilterActive = false;
     }
 
     void stopDiscoveryTimeout() {
@@ -374,7 +320,6 @@ namespace {
     }
 
     void handleAdvertisement(IBluetoothLEAdvertisementReceivedEventArgs* args) {
-      if (!choosing) return;
       UINT64 address = 0;
       if (FAILED(args->get_BluetoothAddress(&address))) return;
 
@@ -432,13 +377,45 @@ namespace {
         }
       }
 
-      const std::string deviceId = normalizeMac(bluetoothAddressToString(address));
-      if (!watcherSeen.insert(deviceId).second && manufacturer.empty()) {
-        return;
+      namespace adv = ABI::Windows::Devices::Bluetooth::Advertisement;
+      Map<String, Vector<uint8_t>> serviceData;
+      std::optional<int> txPower, appearance;
+      ComPtr<IVector<adv::BluetoothLEAdvertisementDataSection*>> sections;
+      if (SUCCEEDED(advertisement->get_DataSections(&sections)) && sections) {
+        unsigned int count = 0;
+        sections->get_Size(&count);
+        for (unsigned int i = 0; i < count; ++i) {
+          ComPtr<adv::IBluetoothLEAdvertisementDataSection> section;
+          BYTE type = 0;
+          if (FAILED(sections->GetAt(i, &section)) || FAILED(section->get_DataType(&type))) continue;
+          const unsigned int width = type == 0x16 ? 2 : type == 0x20 ? 4 : type == 0x21 ? 16 : 0;
+          ComPtr<IBuffer> data;
+          ComPtr<IBufferByteAccess> access;
+          UINT32 size = 0;
+          BYTE* bytes = nullptr;
+          if ((!width && type != 0x0a && type != 0x19) || FAILED(section->get_Data(&data)) || !data || FAILED(data->get_Length(&size)) ||
+              size < width || FAILED(data.As(&access)) || FAILED(access->Buffer(&bytes)) || !bytes) continue;
+          if (type == 0x0a) {
+            if (size == 1) txPower = static_cast<int8_t>(bytes[0]);
+            continue;
+          }
+          if (type == 0x19) {
+            if (size == 2) appearance = bytes[0] | (bytes[1] << 8);
+            continue;
+          }
+          String uuid;
+          for (unsigned int j = 0; j < width; ++j) {
+            if (width == 16 && (j == 4 || j == 6 || j == 8 || j == 10)) uuid += "-";
+            char pair[3];
+            snprintf(pair, sizeof(pair), "%02x", bytes[width - j - 1]);
+            uuid += pair;
+          }
+          serviceData.emplace(Bluetooth::normalizeUUID(uuid), Vector<uint8_t>(bytes + width, bytes + size));
+        }
       }
-
-      svc.loop.dispatch([this, deviceId, name, rssi, services, manufacturer]() {
-        this->processDeviceCandidate(deviceId, name, rssi, services, manufacturer);
+      const auto deviceId = normalizeMac(bluetoothAddressToString(address));
+      svc.loop.dispatch([this, deviceId, name, rssi, services, manufacturer, serviceData, txPower, appearance] {
+        processDeviceCandidate(deviceId, name, rssi, services, manufacturer, serviceData, txPower, appearance);
       });
     }
 
@@ -447,9 +424,11 @@ namespace {
       const std::string& name,
       int rssi,
       const std::vector<std::string>& servicesIn,
-      const std::vector<std::pair<uint16_t, std::vector<uint8_t>>>& manufacturerVec
+      const std::vector<std::pair<uint16_t, std::vector<uint8_t>>>& manufacturerVec,
+      const Map<String, Vector<uint8_t>>& serviceData,
+      std::optional<int> txPower, std::optional<int> appearance
     ) {
-      if (!choosing) return;
+      if (!choosing && !watched.contains(id)) return;
 
       Vector<String> services;
       services.reserve(servicesIn.size());
@@ -465,51 +444,12 @@ namespace {
         manufacturer[entry.first] = std::move(bytes);
       }
 
-      if (!Bluetooth::anyFilterMatches(requestFilters, String(name.c_str()), services, manufacturer)) {
+      if (watched.contains(id)) svc.advertisement({id, name, services, manufacturer, serviceData, rssi, txPower, appearance});
+      if (!choosing || !Bluetooth::anyFilterMatches(requestFilters, String(name.c_str()), services, manufacturer, serviceData)) {
         return;
       }
 
-      DeviceInfo info;
-      info.name = String(name.c_str());
-      info.rssi = rssi;
-      info.services = services;
-      info.manufacturer = manufacturer;
-      discovered[id] = info;
-
-      JSON::Object evt = JSON::Object::Entries {{
-        {"id", String(id.c_str())},
-        {"name", info.name},
-        {"rssi", (int64_t) rssi}
-      }};
-      if (!services.empty()) {
-        JSON::Array servicesJson;
-        for (const auto& s : services) servicesJson.push(s);
-        evt.set("services", servicesJson);
-      }
-      if (!manufacturerVec.empty()) {
-        JSON::Array mdJson;
-        for (const auto& entry : manufacturerVec) {
-          JSON::Object md = JSON::Object::Entries {{
-            {"companyId", (int64_t) entry.first},
-            {"encoding", String("base64")}
-          }};
-          if (!entry.second.empty()) {
-            bytes::Buffer buf(entry.second.size());
-            memcpy(buf.data(), entry.second.data(), entry.second.size());
-            md.set("data", buf.str(bytes::Buffer::Encoding::BASE64));
-          } else {
-            md.set("data", String(""));
-          }
-          mdJson.push(md);
-        }
-        evt.set("manufacturerData", mdJson);
-      }
-
-      if (auto app = oro::runtime::app::App::sharedApplication()) {
-        for (const auto &win : app->runtime.windowManager.windows) {
-          if (win && win->bridge) win->bridge->emit("bluetooth.devicefound", evt.str());
-        }
-      }
+      svc.discovered(pendingSeq, {id, name, services, manufacturer, serviceData});
     }
 
     void getAvailability(const std::string& seq, const oro::runtime::core::Service::Callback cb) const override {
@@ -547,13 +487,6 @@ namespace {
     cb(seq, json, oro::runtime::QueuedResponse{});
   }
 
-    void getDevices(const std::string& seq, const oro::runtime::core::Service::Callback cb) override {
-      JSON::Object json = JSON::Object::Entries {{
-        "data", JSON::Object::Entries {{"devices", JSON::Array {}}}
-      }};
-      cb(seq, json, oro::runtime::QueuedResponse{});
-    }
-
     // Minimal requestDevice: enumerate remembered/connected/authenticated devices via classic APIs and emit chooser events.
     void requestDevice(const std::string& seq, const JSON::Any& options, const oro::runtime::core::Service::Callback cb) override {
       auto matchMode = Bluetooth::ParsedRequestDeviceOptions::ServiceMatchMode::All;
@@ -583,8 +516,6 @@ namespace {
         return cb(seq, json, oro::runtime::QueuedResponse{});
       }
 
-      discovered.clear();
-      watcherSeen.clear();
 
       int timeoutMs = requestFilters.timeoutMs;
       if (timeoutMs <= 0) {
@@ -600,13 +531,7 @@ namespace {
 
       choosing = true; pendingSeq = seq; pendingCb = cb;
 
-      // Inform renderer to present chooser
-      if (auto app = oro::runtime::app::App::sharedApplication()) {
-        JSON::Object evt = JSON::Object::Entries {{"reason", "requestDevice"}};
-        for (const auto &win : app->runtime.windowManager.windows) {
-          if (win && win->bridge) win->bridge->emit("bluetooth.chooserequest", evt.str());
-        }
-      }
+      svc.chooserStarted(seq);
 
       stopDiscoveryTimeout();
       discoveryTimeoutThread = std::jthread([this, timeoutMs](std::stop_token token) {
@@ -632,215 +557,21 @@ namespace {
             pendingSeq.clear();
             pendingCb = nullptr;
           }
-          stopWatcher();
-          discovered.clear();
+          if (watched.empty()) stopWatcher();
         });
       });
 
-      // Enumerate radios
-      HMODULE bth = LoadLibraryA("BluetoothApis.dll");
-      if (!bth) return; // silent failure; no devices to emit
-
-      BLUETOOTH_FIND_RADIO_PARAMS rparams{ sizeof(BLUETOOTH_FIND_RADIO_PARAMS) };
-      using PFN_BluetoothFindFirstRadio = decltype(&BluetoothFindFirstRadio);
-      using PFN_BluetoothFindNextRadio = decltype(&BluetoothFindNextRadio);
-      using PFN_BluetoothFindRadioClose = decltype(&BluetoothFindRadioClose);
-      auto pFirstRadio = reinterpret_cast<PFN_BluetoothFindFirstRadio>(GetProcAddress(bth, "BluetoothFindFirstRadio"));
-      auto pNextRadio = reinterpret_cast<PFN_BluetoothFindNextRadio>(GetProcAddress(bth, "BluetoothFindNextRadio"));
-      auto pCloseRadio = reinterpret_cast<PFN_BluetoothFindRadioClose>(GetProcAddress(bth, "BluetoothFindRadioClose"));
-
-      if (!pFirstRadio || !pNextRadio || !pCloseRadio) { FreeLibrary(bth); return; }
-
-      const bool hasFilters = !requestFilters.acceptAllDevices && !requestFilters.filters.empty();
-      manufacturerFilterActive = false;
-      if (hasFilters) {
-        for (const auto& filter : requestFilters.filters) {
-          if (!filter.manufacturerData.empty()) { manufacturerFilterActive = true; break; }
-        }
-      }
-      if (manufacturerFilterActive) {
-        if (FAILED(ensureWatcherStarted())) {
-          manufacturerFilterActive = false;
-        }
-      } else {
-        stopWatcher();
-      }
-      bool servicesLoaded = false;
-      bool servicesLoadOk = false;
-      std::unordered_set<std::string> deviceServices;
-      bool manufacturerFilterPresent = false;
-
-      auto loadServices = [&](const std::string& deviceId) -> bool {
-        if (servicesLoaded) return servicesLoadOk;
-        servicesLoaded = true;
-        servicesLoadOk = false;
-        if (!isLoadedGatt()) return false;
-        const std::wstring path = findBleDevicePath(deviceId);
-        if (path.empty()) return false;
-        HANDLE h = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (h == INVALID_HANDLE_VALUE || h == nullptr) {
-          return false;
-        }
-        auto &f = gatt();
-        USHORT count = 0;
-        HRESULT hr = f.GetServices(h, 0, nullptr, &count, BLUETOOTH_GATT_FLAG_NONE);
-        if (FAILED(hr) && hr != HRESULT_FROM_WIN32(ERROR_MORE_DATA)) {
-          CloseHandle(h);
-          return false;
-        }
-        std::vector<BTH_LE_GATT_SERVICE> svcs; svcs.resize(count);
-        if (count > 0) {
-          hr = f.GetServices(h, count, svcs.data(), &count, BLUETOOTH_GATT_FLAG_NONE);
-          if (FAILED(hr)) {
-            CloseHandle(h);
-            return false;
-          }
-        }
-        deviceServices.clear();
-        for (auto &svc : svcs) {
-          auto uuid = bthLeUuidToString(svc.ServiceUuid);
-          auto normalized = Bluetooth::normalizeUUID(String(uuid.c_str()));
-          deviceServices.insert(std::string(normalized.c_str()));
-        }
-        CloseHandle(h);
-        servicesLoadOk = true;
-        return true;
-      };
-
-      using PFN_BluetoothFindFirstDevice = decltype(&BluetoothFindFirstDevice);
-      using PFN_BluetoothFindNextDevice = decltype(&BluetoothFindNextDevice);
-      using PFN_BluetoothFindDeviceClose = decltype(&BluetoothFindDeviceClose);
-      using PFN_BluetoothGetDeviceInfo = decltype(&BluetoothGetDeviceInfo);
-
-      auto pFirstDev = reinterpret_cast<PFN_BluetoothFindFirstDevice>(GetProcAddress(bth, "BluetoothFindFirstDevice"));
-      auto pNextDev = reinterpret_cast<PFN_BluetoothFindNextDevice>(GetProcAddress(bth, "BluetoothFindNextDevice"));
-      auto pCloseDev = reinterpret_cast<PFN_BluetoothFindDeviceClose>(GetProcAddress(bth, "BluetoothFindDeviceClose"));
-      auto pGetInfo = reinterpret_cast<PFN_BluetoothGetDeviceInfo>(GetProcAddress(bth, "BluetoothGetDeviceInfo"));
-
-      HANDLE hRadio = nullptr; HBLUETOOTH_RADIO_FIND hFind = pFirstRadio(&rparams, &hRadio);
-      while (hFind && hRadio) {
-        BLUETOOTH_DEVICE_SEARCH_PARAMS sparams{};
-        sparams.dwSize = sizeof(sparams);
-        sparams.fReturnAuthenticated = TRUE;
-        sparams.fReturnRemembered = TRUE;
-        sparams.fReturnUnknown = FALSE;
-        sparams.fReturnConnected = TRUE;
-        sparams.fIssueInquiry = FALSE; // no active inquiry for speed
-        sparams.cTimeoutMultiplier = 0;
-        sparams.hRadio = hRadio;
-
-        BLUETOOTH_DEVICE_INFO info{}; info.dwSize = sizeof(info);
-        HBLUETOOTH_DEVICE_FIND hDev = pFirstDev ? pFirstDev(&sparams, &info) : nullptr;
-        while (hDev) {
-          servicesLoaded = false;
-          servicesLoadOk = false;
-          deviceServices.clear();
-
-          // Ensure full info
-          if (pGetInfo) pGetInfo(hRadio, &info);
-          // Build device id string from address (big-endian hex pairs)
-          const ULONGLONG a = info.Address.ullLong;
-          char idbuf[18];
-          snprintf(idbuf, sizeof(idbuf), "%02llX:%02llX:%02llX:%02llX:%02llX:%02llX",
-            (a >> 40) & 0xFF, (a >> 32) & 0xFF, (a >> 24) & 0xFF,
-            (a >> 16) & 0xFF, (a >> 8) & 0xFF, a & 0xFF);
-          // Convert the bounded UTF-16 device name to UTF-8.
-          size_t nameLength = 0;
-          while (
-            nameLength < ARRAYSIZE(info.szName) &&
-            info.szName[nameLength] != L'\0'
-          ) {
-            nameLength++;
-          }
-          const auto name = oro::runtime::string::convertWStringToString(
-            oro::runtime::WString(info.szName, nameLength)
-          );
-          const std::string deviceId = normalizeMac(idbuf);
-          bool show = requestFilters.acceptAllDevices;
-          if (!show && hasFilters) {
-            for (const auto& filter : requestFilters.filters) {
-              bool matches = true;
-              if (filter.hasName && name != filter.name.c_str()) matches = false;
-              if (matches && filter.hasNamePrefix) {
-                const std::string prefix = filter.namePrefix.c_str();
-                if (name.rfind(prefix, 0) != 0) matches = false;
-              }
-              if (matches && !filter.manufacturerData.empty()) {
-                manufacturerFilterPresent = true;
-                matches = false; // manufacturer filtering unsupported on Windows
-              }
-              if (matches && !filter.services.empty()) {
-                if (!loadServices(deviceId) || deviceServices.empty()) {
-                  matches = false;
-                } else if (requestFilters.servicesMatch == Bluetooth::ParsedRequestDeviceOptions::ServiceMatchMode::All) {
-                  for (const auto& svc : filter.services) {
-                    auto normalized = Bluetooth::normalizeUUID(svc);
-                    if (!deviceServices.count(std::string(normalized.c_str()))) {
-                      matches = false;
-                      break;
-                    }
-                  }
-                } else {
-                  bool anyPresent = false;
-                  for (const auto& svc : filter.services) {
-                    auto normalized = Bluetooth::normalizeUUID(svc);
-                    if (deviceServices.count(std::string(normalized.c_str()))) {
-                      anyPresent = true;
-                      break;
-                    }
-                  }
-                  matches = anyPresent;
-                }
-              }
-              if (matches) {
-                show = true;
-                break;
-              }
-            }
-          }
-
-          if (!show) {
-            BLUETOOTH_DEVICE_INFO next{};
-            next.dwSize = sizeof(next);
-            if (!pNextDev(hDev, &next)) {
-              pCloseDev(hDev);
-              hDev = nullptr;
-            } else {
-              info = next;
-            }
-            continue;
-          }
-
-          std::vector<std::string> serviceList;
-          serviceList.reserve(deviceServices.size());
-          for (const auto& svcName : deviceServices) serviceList.push_back(svcName);
-          std::vector<std::pair<uint16_t, std::vector<uint8_t>>> emptyManufacturer;
-          processDeviceCandidate(deviceId, name, 0, serviceList, emptyManufacturer);
-
-          BLUETOOTH_DEVICE_INFO next{}; next.dwSize = sizeof(next);
-          if (!pNextDev(hDev, &next)) { pCloseDev(hDev); hDev = nullptr; }
-          else info = next;
-        }
-
-        CloseHandle(hRadio);
-        HANDLE nextRadio = nullptr;
-        if (!pNextRadio(hFind, &nextRadio)) { pCloseRadio(hFind); hFind = nullptr; }
-        hRadio = nextRadio;
-      }
-
-      if (manufacturerFilterPresent && !manufacturerFilterActive && choosing && pendingCb) {
-        JSON::Object err = JSON::Object::Entries {{
-          {"type", "NotSupportedError"},
-          {"message", "Bluetooth manufacturerData filters are not supported on Windows"}
-        }};
-        pendingCb(pendingSeq, JSON::Object::Entries {{"err", err}}, oro::runtime::QueuedResponse{});
-        pendingSeq.clear(); pendingCb = nullptr;
-        choosing = false;
+      if (FAILED(ensureWatcherStarted())) {
         stopDiscoveryTimeout();
+        choosing = false;
+        pendingCb = nullptr;
+        pendingSeq.clear();
+        cb(seq, JSON::Object::Entries{{"err", JSON::Object::Entries{
+          {"type", "NotFoundError"}, {"message", "Bluetooth LE discovery is unavailable"}
+        }}}, {});
       }
-
-      FreeLibrary(bth);
     }
+
     static inline std::string normalizeMac(const std::string& mac) {
       std::string s; s.reserve(mac.size());
       for (auto c : mac) { if (c != ':' && c != '-') s.push_back((char) ::toupper((unsigned char)c)); }
@@ -853,8 +584,7 @@ namespace {
       const std::string& characteristicUuid
     ) {
       return normalizeMac(deviceId) + "|" +
-        Bluetooth::normalizeUUID(serviceUuid) + "|" +
-        Bluetooth::normalizeUUID(characteristicUuid);
+        serviceUuid + "|" + characteristicUuid;
     }
 
     static inline std::wstring toLower(const std::wstring& in) {
@@ -936,6 +666,7 @@ namespace {
 
     void gattDisconnect(const std::string& seq, const Bluetooth::DeviceID& deviceId, const oro::runtime::core::Service::Callback cb) override {
       const auto key = normalizeMac(deviceId);
+      includedServices.erase(key);
       // Unregister any subscriptions for this device
       for (auto it = subscriptions.begin(); it != subscriptions.end(); ) {
         if (it->first.rfind(key + "|", 0) == 0) {
@@ -953,54 +684,10 @@ namespace {
         if (it->second && it->second != INVALID_HANDLE_VALUE) CloseHandle(it->second);
         connections.erase(it);
       }
-      // Emit gattserverdisconnected to all windows
-      if (auto app = oro::runtime::app::App::sharedApplication()) {
-        oro::runtime::JSON::Object evt = oro::runtime::JSON::Object::Entries {{
-          {"deviceId", oro::runtime::String(deviceId.c_str())},
-          {"reason", oro::runtime::String("")}
-        }};
-        for (const auto &win : app->runtime.windowManager.windows) {
-          if (win && win->bridge) win->bridge->emit("bluetooth.gattserverdisconnected", evt.str());
-        }
-      }
+      svc.disconnected(deviceId);
       JSON::Object j = JSON::Object::Entries {{"data", JSON::Object {}}};
       cb(seq, j, oro::runtime::QueuedResponse{});
     }
-    void gattGetPrimaryService(const std::string& seq, const Bluetooth::DeviceID& deviceId, const std::string& serviceFilter, const oro::runtime::core::Service::Callback cb) override {
-      this->gattGetPrimaryServices(seq, deviceId, serviceFilter, [cb, serviceFilter](
-        std::string responseSeq,
-        JSON::Any json,
-        oro::runtime::QueuedResponse queuedResponse
-      ) {
-        auto& response = json.as<JSON::Object>();
-        if (response.has("err")) return cb(responseSeq, json, queuedResponse);
-        auto& data = response.get("data").as<JSON::Object>();
-        auto& services = data.get("services").as<JSON::Array>();
-        const auto normalizedFilter = Bluetooth::normalizeUUID(serviceFilter);
-        bool found = false;
-        for (size_t i = 0; i < services.size(); ++i) {
-          if (Bluetooth::normalizeUUID(services[i].str()) == normalizedFilter) {
-            found = true;
-            break;
-          }
-        }
-        if (!found) {
-          JSON::Object err = JSON::Object::Entries {{
-            {"type", "NotFoundError"},
-            {"message", "Service not found"}
-          }};
-          cb(responseSeq, JSON::Object::Entries {{"err", err}}, queuedResponse);
-        } else {
-          cb(responseSeq, JSON::Object::Entries {{
-            "data",
-            JSON::Object::Entries {{
-              {"service", normalizedFilter}
-            }}
-          }}, queuedResponse);
-        }
-      });
-    }
-
     void gattGetPrimaryServices(const std::string& seq, const Bluetooth::DeviceID& deviceId, const std::string& serviceFilter, const oro::runtime::core::Service::Callback cb) override {
       auto it = connections.find(normalizeMac(deviceId));
       if (it == connections.end()) {
@@ -1040,12 +727,11 @@ namespace {
         }
       }
       JSON::Array arr;
-      GUID filterGuid{};
-      bool hasFilter = serviceFilter.size() > 0 && parseGuid(serviceFilter, filterGuid);
+      const bool hasFilter = !serviceFilter.empty();
       for (auto &s : svcs) {
         const auto u = bthLeUuidToString(s.ServiceUuid);
-        if (!hasFilter || _stricmp(u.c_str(), guidToString(filterGuid).c_str()) == 0) {
-          arr.push(String(u.c_str()));
+        if (!hasFilter || u == serviceFilter) {
+          arr.push(instanceId(s));
         }
       }
       if (hasFilter && arr.size() == 0) {
@@ -1061,41 +747,6 @@ namespace {
           {"services", arr}
         }}
       }}, oro::runtime::QueuedResponse{});
-    }
-
-    void serviceGetCharacteristic(const std::string& seq, const Bluetooth::DeviceID& deviceId, const std::string& serviceUuid, const std::string& charUuid, const oro::runtime::core::Service::Callback cb) override {
-      this->serviceGetCharacteristics(seq, deviceId, serviceUuid, "", [cb, charUuid](
-        std::string responseSeq,
-        JSON::Any json,
-        oro::runtime::QueuedResponse queuedResponse
-      ) {
-        auto& response = json.as<JSON::Object>();
-        if (response.has("err")) return cb(responseSeq, json, queuedResponse);
-        auto& data = response.get("data").as<JSON::Object>();
-        auto& characteristics = data.get("characteristics").as<JSON::Array>();
-        const auto normalizedUuid = Bluetooth::normalizeUUID(charUuid);
-        bool found = false;
-        for (size_t i = 0; i < characteristics.size(); ++i) {
-          if (Bluetooth::normalizeUUID(characteristics[i].str()) == normalizedUuid) {
-            found = true;
-            break;
-          }
-        }
-        if (!found) {
-          JSON::Object err = JSON::Object::Entries {{
-            {"type", "NotFoundError"},
-            {"message", "Characteristic not found"}
-          }};
-          cb(responseSeq, JSON::Object::Entries {{"err", err}}, queuedResponse);
-        } else {
-          cb(responseSeq, JSON::Object::Entries {{
-            "data",
-            JSON::Object::Entries {{
-              {"characteristic", normalizedUuid}
-            }}
-          }}, queuedResponse);
-        }
-      });
     }
 
     void serviceGetCharacteristics(const std::string& seq, const Bluetooth::DeviceID& deviceId, const std::string& serviceUuid, const std::string&, const oro::runtime::core::Service::Callback cb) override {
@@ -1137,17 +788,10 @@ namespace {
           return cb(seq, JSON::Object::Entries {{"err", err}}, oro::runtime::QueuedResponse{});
         }
       }
-      GUID svcGuid{};
-      if (!parseGuid(serviceUuid, svcGuid)) {
-        JSON::Object err = JSON::Object::Entries {{
-          {"type", "TypeError"},
-          {"message", "Invalid service UUID"}
-        }};
-        return cb(seq, JSON::Object::Entries {{"err", err}}, oro::runtime::QueuedResponse{});
-      }
+      for (const auto& [id, child] : includedServices[normalizeMac(deviceId)]) svcs.push_back(child);
       BTH_LE_GATT_SERVICE* target = nullptr;
       for (auto &s : svcs) {
-        if (bthLeUuidEqualsGuid(s.ServiceUuid, svcGuid)) {
+        if (instanceId(s) == serviceUuid) {
           target = &s;
           break;
         }
@@ -1184,8 +828,8 @@ namespace {
       JSON::Array arr;
       JSON::Object propsMap;
       for (auto &c : clist) {
-        const auto u = bthLeUuidToString(c.CharacteristicUuid);
-        arr.push(String(u.c_str()));
+        const auto id = instanceId(c);
+        arr.push(id);
         JSON::Object props = JSON::Object::Entries {{
           {"broadcast", (bool) c.IsBroadcastable},
           {"read", (bool) c.IsReadable},
@@ -1197,7 +841,7 @@ namespace {
           {"reliableWrite", false},
           {"writableAuxiliaries", (bool) c.HasExtendedProperties}
         }};
-        propsMap.set(String(u.c_str()), props);
+        propsMap.set(id, props);
       }
       cb(seq, JSON::Object::Entries {{"data", JSON::Object::Entries {{"characteristics", arr}, {"propertiesByCharacteristic", propsMap}}}}, oro::runtime::QueuedResponse{});
     }
@@ -1227,17 +871,10 @@ namespace {
       if (sc > 0) {
         f.GetServices(it->second, sc, svcs.data(), &sc, BLUETOOTH_GATT_FLAG_NONE);
       }
-      GUID svcGuid{};
-      if (!parseGuid(serviceUuid, svcGuid)) {
-        JSON::Object err = JSON::Object::Entries {{
-          {"type", "TypeError"},
-          {"message", "Invalid service UUID"}
-        }};
-        return cb(seq, JSON::Object::Entries {{"err", err}}, oro::runtime::QueuedResponse{});
-      }
+      for (const auto& [id, child] : includedServices[normalizeMac(deviceId)]) svcs.push_back(child);
       BTH_LE_GATT_SERVICE* target = nullptr;
       for (auto &s : svcs) {
-        if (bthLeUuidEqualsGuid(s.ServiceUuid, svcGuid)) {
+        if (instanceId(s) == serviceUuid) {
           target = &s;
           break;
         }
@@ -1256,17 +893,9 @@ namespace {
       if (cc > 0) {
         f.GetCharacteristics(it->second, target, cc, clist.data(), &cc, BLUETOOTH_GATT_FLAG_NONE);
       }
-      GUID chrGuid{};
-      if (!parseGuid(charUuid, chrGuid)) {
-        JSON::Object err = JSON::Object::Entries {{
-          {"type", "TypeError"},
-          {"message", "Invalid characteristic UUID"}
-        }};
-        return cb(seq, JSON::Object::Entries {{"err", err}}, oro::runtime::QueuedResponse{});
-      }
       BTH_LE_GATT_CHARACTERISTIC* chr = nullptr;
       for (auto &c : clist) {
-        if (bthLeUuidEqualsGuid(c.CharacteristicUuid, chrGuid)) {
+        if (instanceId(c) == charUuid) {
           chr = &c;
           break;
         }
@@ -1309,7 +938,7 @@ namespace {
       cb(seq, JSON::Object {}, oro::runtime::QueuedResponse{ oro::runtime::crypto::rand64(), 0, data.shared(), data.size(), hdr.str() });
     }
 
-    void characteristicWriteValue(const std::string& seq, const Bluetooth::DeviceID& deviceId, const std::string& serviceUuid, const std::string& charUuid, const bytes::Buffer& value, const oro::runtime::core::Service::Callback cb) override {
+    void characteristicWriteValue(const std::string& seq, const Bluetooth::DeviceID& deviceId, const std::string& serviceUuid, const std::string& charUuid, const bytes::Buffer& value, bool withoutResponse, const oro::runtime::core::Service::Callback cb) override {
       auto it = connections.find(normalizeMac(deviceId));
       if (it == connections.end()) {
         JSON::Object err = JSON::Object::Entries {{
@@ -1333,17 +962,10 @@ namespace {
       if (sc > 0) {
         f.GetServices(it->second, sc, svcs.data(), &sc, BLUETOOTH_GATT_FLAG_NONE);
       }
-      GUID svcGuid{};
-      if (!parseGuid(serviceUuid, svcGuid)) {
-        JSON::Object err = JSON::Object::Entries {{
-          {"type", "TypeError"},
-          {"message", "Invalid service UUID"}
-        }};
-        return cb(seq, JSON::Object::Entries {{"err", err}}, oro::runtime::QueuedResponse{});
-      }
+      for (const auto& [id, child] : includedServices[normalizeMac(deviceId)]) svcs.push_back(child);
       BTH_LE_GATT_SERVICE* target = nullptr;
       for (auto &s : svcs) {
-        if (bthLeUuidEqualsGuid(s.ServiceUuid, svcGuid)) {
+        if (instanceId(s) == serviceUuid) {
           target = &s;
           break;
         }
@@ -1362,17 +984,9 @@ namespace {
       if (cc > 0) {
         f.GetCharacteristics(it->second, target, cc, clist.data(), &cc, BLUETOOTH_GATT_FLAG_NONE);
       }
-      GUID chrGuid{};
-      if (!parseGuid(charUuid, chrGuid)) {
-        JSON::Object err = JSON::Object::Entries {{
-          {"type", "TypeError"},
-          {"message", "Invalid characteristic UUID"}
-        }};
-        return cb(seq, JSON::Object::Entries {{"err", err}}, oro::runtime::QueuedResponse{});
-      }
       BTH_LE_GATT_CHARACTERISTIC* chr = nullptr;
       for (auto &c : clist) {
-        if (bthLeUuidEqualsGuid(c.CharacteristicUuid, chrGuid)) {
+        if (instanceId(c) == charUuid) {
           chr = &c;
           break;
         }
@@ -1398,18 +1012,8 @@ namespace {
         chr,
         v,
         0,
-        BLUETOOTH_GATT_FLAG_WRITE_WITHOUT_RESPONSE
+        withoutResponse ? BLUETOOTH_GATT_FLAG_WRITE_WITHOUT_RESPONSE : BLUETOOTH_GATT_FLAG_NONE
       );
-      if (FAILED(hr)) {
-        // Try with response
-        hr = f.WriteCharacteristicValue(
-          it->second,
-          chr,
-          v,
-          0,
-          BLUETOOTH_GATT_FLAG_NONE
-        );
-      }
       if (FAILED(hr)) {
         JSON::Object err = JSON::Object::Entries {{
           {"type", "OperationError"},
@@ -1460,17 +1064,9 @@ namespace {
       if (sc > 0) {
         f.GetServices(it->second, sc, svcs.data(), &sc, BLUETOOTH_GATT_FLAG_NONE);
       }
-      GUID svcGuid{};
-      if (!parseGuid(serviceUuid, svcGuid)) {
-        JSON::Object err = JSON::Object::Entries {{
-          {"type", "TypeError"},
-          {"message", "Invalid service UUID"}
-        }};
-        return cb(seq, JSON::Object::Entries {{"err", err}}, oro::runtime::QueuedResponse{});
-      }
       BTH_LE_GATT_SERVICE* svcPtr = nullptr;
       for (auto &s : svcs) {
-        if (bthLeUuidEqualsGuid(s.ServiceUuid, svcGuid)) {
+        if (instanceId(s) == serviceUuid) {
           svcPtr = &s;
           break;
         }
@@ -1489,17 +1085,9 @@ namespace {
       if (cc > 0) {
         f.GetCharacteristics(it->second, svcPtr, cc, clist.data(), &cc, BLUETOOTH_GATT_FLAG_NONE);
       }
-      GUID chrGuid{};
-      if (!parseGuid(charUuid, chrGuid)) {
-        JSON::Object err = JSON::Object::Entries {{
-          {"type", "TypeError"},
-          {"message", "Invalid characteristic UUID"}
-        }};
-        return cb(seq, JSON::Object::Entries {{"err", err}}, oro::runtime::QueuedResponse{});
-      }
       BTH_LE_GATT_CHARACTERISTIC* chr = nullptr;
       for (auto &c : clist) {
-        if (bthLeUuidEqualsGuid(c.CharacteristicUuid, chrGuid)) {
+        if (instanceId(c) == charUuid) {
           chr = &c;
           break;
         }
@@ -1517,9 +1105,9 @@ namespace {
       reg.Characteristics[0] = *chr;
       auto ctx = std::make_unique<NotifyContext>();
       ctx->self = this;
-      ctx->deviceId = normalizeMac(deviceId);
-      ctx->service = guidToString(svcGuid);
-      ctx->characteristic = guidToString(chrGuid);
+      ctx->deviceId = deviceId;
+      ctx->service = serviceUuid;
+      ctx->characteristic = charUuid;
       BLUETOOTH_GATT_EVENT_HANDLE handle = nullptr;
       HRESULT hr = f.RegisterEvent(it->second, CharacteristicValueChangedEvent, &reg, &onGattEvent, ctx.get(), &handle, BLUETOOTH_GATT_FLAG_NONE);
       if (FAILED(hr)) {
@@ -1553,52 +1141,6 @@ namespace {
       }
       cb(seq, JSON::Object::Entries {{"data", JSON::Object {}}}, oro::runtime::QueuedResponse{});
     }
-    void chooseDevice(const std::string& seq, const Bluetooth::DeviceID& deviceId, const oro::runtime::core::Service::Callback cb) override {
-      // Resolve the IPC call immediately
-      cb(seq, JSON::Object::Entries {{"data", JSON::Object {}}}, oro::runtime::QueuedResponse{});
-      if (choosing && pendingCb) {
-        const auto normalizedDeviceId = normalizeMac(deviceId);
-        // Finish the pending requestDevice with chosen id
-        JSON::Object device = JSON::Object::Entries {{
-          {"id", String(normalizedDeviceId.c_str())},
-          {"name", String("")}
-        }};
-        const auto it = discovered.find(normalizedDeviceId);
-        if (it != discovered.end()) {
-          device.set("name", it->second.name);
-          if (!it->second.services.empty()) {
-            JSON::Array servicesJson;
-            for (const auto& s : it->second.services) servicesJson.push(s);
-            device.set("services", servicesJson);
-          }
-          if (!it->second.manufacturer.empty()) {
-            JSON::Array mdJson;
-            for (const auto& entry : it->second.manufacturer) {
-              JSON::Object md = JSON::Object::Entries {{
-                {"companyId", (int64_t) entry.first},
-                {"encoding", String("base64")}
-              }};
-              if (!entry.second.empty()) {
-                bytes::Buffer buf(entry.second.size());
-                memcpy(buf.data(), entry.second.data(), entry.second.size());
-                md.set("data", buf.str(bytes::Buffer::Encoding::BASE64));
-              } else {
-                md.set("data", String(""));
-              }
-              mdJson.push(md);
-            }
-            device.set("manufacturerData", mdJson);
-          }
-        }
-        pendingCb(pendingSeq, JSON::Object::Entries {{"data", JSON::Object::Entries {{"device", device}}}}, oro::runtime::QueuedResponse{});
-        choosing = false;
-        pendingSeq.clear();
-        pendingCb = nullptr;
-        stopDiscoveryTimeout();
-        stopWatcher();
-        discovered.clear();
-      }
-    }
     void cancelRequest(const std::string& seq, const oro::runtime::core::Service::Callback cb) override {
       cb(seq, JSON::Object::Entries {{"err", JSON::Object::Entries {{"type", "AbortError"}, {"message", "Cancelled"}}}}, oro::runtime::QueuedResponse{});
       if (choosing && pendingCb) {
@@ -1607,36 +1149,135 @@ namespace {
         pendingSeq.clear();
         pendingCb = nullptr;
         stopDiscoveryTimeout();
-        stopWatcher();
-        discovered.clear();
+        if (watched.empty()) stopWatcher();
       }
     }
 
-    void restartDiscovery(const std::string& seq, const oro::runtime::core::Service::Callback cb) override {
-      JSON::Object json = JSON::Object::Entries {{
-        "err",
-        JSON::Object::Entries {{
-          {"type", "NotSupportedError"},
-          {"message", "Restarting discovery is not supported on Windows yet"}
-        }}
-      }};
-      cb(seq, json, oro::runtime::QueuedResponse{});
+    void setAdvertisementWatch (const String& address, bool enable, const Bluetooth::Callback cb) override {
+      if (enable) {
+        if (FAILED(ensureWatcherStarted())) return cb("", JSON::Object::Entries{{"err", JSON::Object::Entries{
+          {"type","InvalidStateError"},{"message","Cannot start Bluetooth advertisement watcher"}
+        }}}, {});
+        watched.insert(address);
+      } else {
+        watched.erase(address);
+        if (watched.empty() && !choosing) stopWatcher();
+      }
+      cb("", JSON::Object::Entries{{"data", JSON::Object{}}}, {});
     }
 
-    void deviceWatchAdvertisements(const std::string& seq, const Bluetooth::DeviceID&, const oro::runtime::core::Service::Callback cb) override {
-      JSON::Object err = JSON::Object::Entries {{
-        {"type", "NotSupportedError"},
-        {"message", String("BluetoothDevice.watchAdvertisements is not supported on Windows yet")}
-      }};
-      cb(seq, JSON::Object::Entries {{"err", err}}, oro::runtime::QueuedResponse{});
+    template <typename T, typename Fetch>
+    static HRESULT listGatt (std::vector<T>& values, Fetch fetch) {
+      USHORT count = 0;
+      HRESULT hr = fetch(0, nullptr, &count);
+      if (hr == HRESULT_FROM_WIN32(ERROR_NOT_FOUND)) return S_OK;
+      if (FAILED(hr) && hr != HRESULT_FROM_WIN32(ERROR_MORE_DATA)) return hr;
+      if (!count) return S_OK;
+      values.resize(count);
+      hr = fetch(count, values.data(), &count);
+      if (SUCCEEDED(hr)) values.resize(count);
+      return hr;
     }
 
-    void deviceForget(const std::string& seq, const Bluetooth::DeviceID&, const oro::runtime::core::Service::Callback cb) override {
-      JSON::Object err = JSON::Object::Entries {{
-        {"type", "NotSupportedError"},
-        {"message", String("BluetoothDevice.forget is not supported on Windows yet")}
-      }};
-      cb(seq, JSON::Object::Entries {{"err", err}}, oro::runtime::QueuedResponse{});
+    void attribute (const String& seq, const Bluetooth::AttributeRequest& req, const Bluetooth::Callback cb) override {
+      using Action = Bluetooth::AttributeAction;
+      const auto fail = [&](const char* type, const char* message) {
+        cb(seq, JSON::Object::Entries{{"err", JSON::Object::Entries{{"type",type},{"message",message}}}}, {});
+      };
+      const auto key = normalizeMac(req.address);
+      const auto connection = connections.find(key);
+      if (connection == connections.end()) return fail("NetworkError", "Bluetooth device disconnected");
+      const auto handle = connection->second;
+      const auto& f = gatt();
+      if (!f.GetIncludedServices || !f.GetServices || !f.GetDescriptors || !f.GetCharacteristics || !f.ReadDescriptor || !f.WriteDescriptor) {
+        return fail("NotSupportedError", "Windows GATT descriptor or included-service API unavailable");
+      }
+      std::vector<BTH_LE_GATT_SERVICE> primary;
+      if (FAILED(listGatt(primary, [&](USHORT size, BTH_LE_GATT_SERVICE* data, USHORT* count) {
+        return f.GetServices(handle, size, data, count, BLUETOOTH_GATT_FLAG_NONE);
+      }))) return fail("NetworkError", "Service discovery failed");
+      const auto top = std::find_if(primary.begin(), primary.end(), [&](const auto& s) { return instanceId(s) == req.service; });
+      auto& known = includedServices[key];
+      auto service = top != primary.end() ? &*top : known.contains(req.service) ? &known.at(req.service) : nullptr;
+      if (!service) return fail("NotFoundError", "Service not found");
+      JSON::Array entries;
+      if (req.action == Action::IncludedServices) {
+        std::vector<BTH_LE_GATT_SERVICE> children;
+        if (FAILED(listGatt(children, [&](USHORT size, BTH_LE_GATT_SERVICE* data, USHORT* count) {
+          return f.GetIncludedServices(handle, service, size, data, count, BLUETOOTH_GATT_FLAG_NONE);
+        }))) return fail("NetworkError", "Included service discovery failed");
+        for (const auto& child : children) {
+          const auto id = instanceId(child);
+          known[id] = child;
+          const bool isPrimary = std::any_of(primary.begin(), primary.end(), [&](const auto& s) { return instanceId(s) == id; });
+          entries.push(JSON::Object::Entries{{"id", id}, {"primary", isPrimary}});
+        }
+        return cb(seq, JSON::Object::Entries{{"data", entries}}, {});
+      }
+      std::vector<BTH_LE_GATT_CHARACTERISTIC> chars;
+      if (FAILED(listGatt(chars, [&](USHORT size, BTH_LE_GATT_CHARACTERISTIC* data, USHORT* count) {
+        return f.GetCharacteristics(handle, service, size, data, count, BLUETOOTH_GATT_FLAG_NONE);
+      }))) return fail("NetworkError", "Characteristic discovery failed");
+      const auto ch = std::find_if(chars.begin(), chars.end(), [&](const auto& c) { return instanceId(c) == req.characteristic; });
+      if (ch == chars.end()) return fail("NotFoundError", "Characteristic not found");
+      std::vector<BTH_LE_GATT_DESCRIPTOR> descriptors;
+      if (FAILED(listGatt(descriptors, [&](USHORT size, BTH_LE_GATT_DESCRIPTOR* data, USHORT* count) {
+        return f.GetDescriptors(handle, &*ch, size, data, count, BLUETOOTH_GATT_FLAG_NONE);
+      }))) return fail("NetworkError", "Descriptor discovery failed");
+      for (auto& descriptor : descriptors) {
+        const auto id = Bluetooth::attributeId(bthLeUuidToString(descriptor.DescriptorUuid), std::to_string(descriptor.AttributeHandle));
+        entries.push(JSON::Object::Entries{{"id", id}});
+        if (req.action == Action::Descriptors || id != req.descriptor) continue;
+        if (req.action == Action::WriteDescriptor) {
+          std::vector<uint8_t> storage(sizeof(BTH_LE_GATT_DESCRIPTOR_VALUE) + req.value.size(), 0);
+          auto* v = reinterpret_cast<BTH_LE_GATT_DESCRIPTOR_VALUE*>(storage.data());
+          v->DescriptorType = descriptor.DescriptorType;
+          v->DescriptorUuid = descriptor.DescriptorUuid;
+          v->DataSize = static_cast<ULONG>(req.value.size());
+          if (v->DataSize) memcpy(v->Data, req.value.data(), v->DataSize);
+          if (FAILED(f.WriteDescriptor(handle, &descriptor, v, BLUETOOTH_GATT_FLAG_NONE))) return fail("NetworkError", "Descriptor write failed");
+          return cb(seq, JSON::Object::Entries{{"data", JSON::Object{}}}, {});
+        }
+        USHORT size = 0;
+        auto hr = f.ReadDescriptor(handle, &descriptor, 0, nullptr, &size, BLUETOOTH_GATT_FLAG_FORCE_READ_FROM_DEVICE);
+        if ((FAILED(hr) && hr != HRESULT_FROM_WIN32(ERROR_MORE_DATA)) || size < offsetof(BTH_LE_GATT_DESCRIPTOR_VALUE, Data)) {
+          return fail("NetworkError", "Descriptor read failed");
+        }
+        std::vector<uint8_t> storage(size);
+        auto* v = reinterpret_cast<BTH_LE_GATT_DESCRIPTOR_VALUE*>(storage.data());
+        if (FAILED(f.ReadDescriptor(handle, &descriptor, size, v, &size, BLUETOOTH_GATT_FLAG_FORCE_READ_FROM_DEVICE))) return fail("NetworkError", "Descriptor read failed");
+        std::vector<uint8_t> value;
+        switch (v->DescriptorType) {
+          case CharacteristicExtendedProperties:
+            value = {static_cast<uint8_t>(!!v->CharacteristicExtendedProperties.IsReliableWriteEnabled | (!!v->CharacteristicExtendedProperties.IsAuxiliariesWritable << 1)), 0};
+            break;
+          case ClientCharacteristicConfiguration:
+            value = {static_cast<uint8_t>(!!v->ClientCharacteristicConfiguration.IsSubscribeToNotification | (!!v->ClientCharacteristicConfiguration.IsSubscribeToIndication << 1)), 0};
+            break;
+          case ServerCharacteristicConfiguration:
+            value = {static_cast<uint8_t>(!!v->ServerCharacteristicConfiguration.IsBroadcast), 0};
+            break;
+          case CharacteristicFormat: {
+            const auto& format = v->CharacteristicFormat;
+            const auto unit = format.Unit.Value.ShortUuid;
+            const auto description = format.Description.Value.ShortUuid;
+            value = {format.Format, format.Exponent, static_cast<uint8_t>(unit), static_cast<uint8_t>(unit >> 8), format.NameSpace,
+              static_cast<uint8_t>(description), static_cast<uint8_t>(description >> 8)};
+            break;
+          }
+          default:
+            if (v->DataSize > storage.size() - offsetof(BTH_LE_GATT_DESCRIPTOR_VALUE, Data)) return fail("NetworkError", "Invalid descriptor data length");
+            value.assign(v->Data, v->Data + v->DataSize);
+        }
+        bytes::Buffer bytes(value.size());
+        if (!value.empty()) memcpy(bytes.data(), value.data(), value.size());
+        http::Headers headers;
+        headers.set("content-type", "application/octet-stream");
+        headers.set("content-length", static_cast<uint64_t>(value.size()));
+        return cb(seq, JSON::Object{}, {oro::runtime::crypto::rand64(), 0, bytes.shared(), bytes.size(), headers.str()});
+      }
+      if (req.action == Action::Descriptors) return cb(seq, JSON::Object::Entries{{"data", entries}}, {});
+      fail("NotFoundError", "Descriptor not found");
     }
   };
 }

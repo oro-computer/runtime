@@ -1,0 +1,23 @@
+[build]
+name = "web-bluetooth-check"
+copy = "app"
+
+[meta]
+bundle_identifier = "oro.qualification.bluetooth"
+version = "1.0.0"
+title = "Web Bluetooth device check"
+
+[window]
+index = "index.html"
+
+[permissions]
+allow_bluetooth = true
+
+[webview]
+headers = "Permissions-Policy: bluetooth=(self)"
+
+[webview.navigator]
+policies_allowed = ""
+
+[device_check]
+external_url = ""

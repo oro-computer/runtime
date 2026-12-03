@@ -1142,6 +1142,11 @@ hooks.onLoad(async () => {
   }
 })
 
+// Start the document API before unrelated native cache requests settle.
+const bluetoothPreload = globalThis.document
+  ? import('./bluetooth-web.js').catch(reportError)
+  : null
+
 // async preload modules
 hooks.onReady(async () => {
   try {
@@ -1156,8 +1161,7 @@ hooks.onReady(async () => {
     // lazily install this
     const errno = await import('../errno.js')
     errors.ErrnoError.errno = errno
-    // Install Web Bluetooth scaffold (navigator.bluetooth)
-    await import('./bluetooth-web.js')
+    await bluetoothPreload
     // Install WebUSB (navigator.usb)
     await import('./usb-web.js')
     // Install WebHID scaffold (navigator.hid)

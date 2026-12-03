@@ -1,0 +1,55 @@
+.TH ORO-INTERNAL-BLUETOOTH-DOCUMENT 3 "" "Oro Runtime" "Oro Runtime API Manual"
+.SH NAME
+oro:internal/bluetooth\-document \- JavaScript API module
+.SH SYNOPSIS
+.nf
+import * as module from 'oro:internal/bluetooth\-document'
+.fi
+.SH DESCRIPTION
+.PP
+oro:internal/bluetooth\-document is a JavaScript API module exposed by the Oro Runtime.
+.SH REFERENCE
+.TP
+\fBinheritedBluetoothDocument()\fR
+Whether this frame uses an inherited document without packaged runtime scripts.
+.TP
+\fBbluetoothContainerAllowsOrigin(element, origin)\fR
+Evaluate the iframe's Bluetooth allowlist for a browser\-reported document origin. The ancestor chain, committed response policy and native document identity require separate checks.
+\fBParameters:\fR
+.br
+\fIelement\fR (HTMLIFrameElement; required)
+.br
+\fIorigin\fR (string; required)
+\fBReturns:\fR
+.br
+\fIboolean\fR
+.TP
+\fBbluetoothDocumentOwner()\fR
+The committed app must be reachable through same\-origin ancestors.
+.TP
+\fBallowsBluetooth(child)\fR
+Check the calling document and each containing frame at use time.
+.TP
+\fBinstallBluetoothFrameOwner()\fR
+Own child sessions in the top document so navigation can interrupt an in\-flight open.
+.TP
+\fBbluetoothDocument()\fR
+Resolve a Bluetooth capability scoped to this document's lifetime.
+.TP
+\fBinheritedBluetoothRequest(command, params, options, bytes)\fR
+Send a Bluetooth operation from an eligible inherited document using its own session.
+\fBParameters:\fR
+.br
+\fIcommand\fR (string; required)
+.br
+\fIparams\fR (Record<string, string \\| number \\| boolean>; required)
+.br
+\fIoptions\fR (BluetoothFrameRequestOptions; optional)
+.br
+\fIbytes\fR (Uint8Array; optional)
+\fBReturns:\fR
+.br
+\fIPromise<{ data?: any, err?: Error }>\fR
+.TP
+\fBcheckBluetoothPolicy()\fR
+Release a child session immediately when its permission policy changes.

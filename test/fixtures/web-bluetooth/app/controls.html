@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Web Bluetooth device check</title>
+    <style>
+      body { font: 1rem/1.5 Inter, system-ui, sans-serif; margin: 2rem auto; max-width: 38rem; padding: 0 1rem }
+      label { display: block; margin: 1rem 0 }
+      button, select, input { font: inherit; margin: .2rem; max-width: 100% }
+      pre { white-space: pre-wrap }
+    </style>
+  </head>
+  <body>
+    <h1>Web Bluetooth device check</h1>
+    <label>Service UUID or name <input id="service" value="battery_service" /></label>
+    <label>Characteristic UUID or name <input id="attribute" value="battery_level" /></label>
+    <button id="choose">Choose device</button>
+    <button id="list">Load saved devices</button>
+    <label>Granted devices <select id="devices"></select></label>
+    <button id="connect">Connect</button>
+    <button id="read">Read</button>
+    <button id="start">Start notifications</button>
+    <button id="stop">Stop notifications</button>
+    <label>Write payload (hex bytes) <input id="hex" placeholder="01 02" /></label>
+    <button id="write">Write with response</button>
+    <button id="command">Write without response</button>
+    <button id="coverage">Choose and check extended GATT and advertisements</button>
+    <button id="instances">Check duplicate UUIDs</button>
+    <button id="disconnect">Disconnect</button>
+    <button id="forget">Forget</button>
+    <pre id="log" role="log" aria-live="polite"></pre>
+    <script type="module" src="./check.js"></script>
+  </body>
+</html>

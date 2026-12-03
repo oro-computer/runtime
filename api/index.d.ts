@@ -21957,17 +21957,471 @@ declare module "oro:internal/usb-web" {
     }
 }
 
+declare module "oro:internal/bluetooth-events" {
+    /**
+     * Attach a Bluetooth object to its event parent, or detach it when revoked.
+     * @param {EventTarget} child
+     * @param {EventTarget|null} parent
+     */
+    export function setEventParent(child: EventTarget, parent: EventTarget | null): void;
+    /**
+     * Start observing with the first listener and stop with the last.
+     * @param {EventTarget} target
+     * @param {string} type
+     * @param {() => (() => void)} start
+     */
+    export function onObservation(target: EventTarget, type: string, start: () => (() => void)): void;
+    /** Read the current event handler attribute. @param {EventTarget} target @param {string} type */
+    export function getHandler(target: EventTarget, type: string): any;
+    /** Replace an event handler while preserving its position in the listener list. @param {EventTarget} target @param {string} type @param {Function|null} value */
+    export function setHandler(target: EventTarget, type: string, value: Function | null): void;
+    /** Event target for a characteristic and its ancestors. */
+    export class CharacteristicEventTarget extends EventTarget {
+        set oncharacteristicvaluechanged(value: ((event: Event) => void) | null);
+        /** @type {((event: Event) => void)|null} */
+        get oncharacteristicvaluechanged(): ((event: Event) => void) | null;
+    }
+    /** Service lifecycle and characteristic event handlers. */
+    export class ServiceEventTarget extends CharacteristicEventTarget {
+        set onserviceadded(value: ((event: Event) => void) | null);
+        /** @type {((event: Event) => void)|null} */
+        get onserviceadded(): ((event: Event) => void) | null;
+        set onservicechanged(value: ((event: Event) => void) | null);
+        /** @type {((event: Event) => void)|null} */
+        get onservicechanged(): ((event: Event) => void) | null;
+        set onserviceremoved(value: ((event: Event) => void) | null);
+        /** @type {((event: Event) => void)|null} */
+        get onserviceremoved(): ((event: Event) => void) | null;
+    }
+    /** Device, service and characteristic event handlers. */
+    export class DeviceEventTarget extends ServiceEventTarget {
+        set ongattserverdisconnected(value: ((event: Event) => void) | null);
+        /** @type {((event: Event) => void)|null} */
+        get ongattserverdisconnected(): ((event: Event) => void) | null;
+        set onadvertisementreceived(value: ((event: import("oro:internal/bluetooth-web").BluetoothAdvertisingEvent) => void) | null);
+        /** @type {((event: import('./bluetooth-web.js').BluetoothAdvertisingEvent) => void)|null} */
+        get onadvertisementreceived(): ((event: import("oro:internal/bluetooth-web").BluetoothAdvertisingEvent) => void) | null;
+    }
+    /** A change in the Bluetooth availability reported to this document. */
+    export class ValueEvent extends Event {
+        /** @param {string} type @param {EventInit & {value?: any}} [init] */
+        constructor(type: string, init?: EventInit & {
+            value?: any;
+        });
+        get value(): any;
+        #private;
+    }
+}
+
+declare module "oro:internal/bluetooth-document" {
+    /** Whether this frame uses an inherited document without packaged runtime scripts. */
+    export function inheritedBluetoothDocument(): boolean;
+    /**
+     * Evaluate the iframe's Bluetooth allowlist for a browser-reported document origin.
+     * The ancestor chain, committed response policy and native document identity require separate checks.
+     * @param {HTMLIFrameElement} element
+     * @param {string} origin
+     * @returns {boolean}
+     */
+    export function bluetoothContainerAllowsOrigin(element: HTMLIFrameElement, origin: string): boolean;
+    /** The committed app must be reachable through same-origin ancestors. */
+    export function bluetoothDocumentOwner(): Window;
+    /** Check the calling document and each containing frame at use time. */
+    export function allowsBluetooth(child?: typeof globalThis): boolean;
+    /** Own child sessions in the top document so navigation can interrupt an in-flight open. */
+    export function installBluetoothFrameOwner(): void;
+    /** Resolve a Bluetooth capability scoped to this document's lifetime. */
+    export function bluetoothDocument(): Promise<any>;
+    /** @typedef {{ responseType?: string }} BluetoothFrameRequestOptions */
+    /**
+     * Send a Bluetooth operation from an eligible inherited document using its own session.
+     * @param {string} command
+     * @param {Record<string, string|number|boolean>} params
+     * @param {BluetoothFrameRequestOptions} [options]
+     * @param {Uint8Array} [bytes]
+     * @returns {Promise<{ data?: any, err?: Error }>}
+     */
+    export function inheritedBluetoothRequest(command: string, params: Record<string, string | number | boolean>, options?: BluetoothFrameRequestOptions, bytes?: Uint8Array): Promise<{
+        data?: any;
+        err?: Error;
+    }>;
+    /** Release a child session immediately when its permission policy changes. */
+    export function checkBluetoothPolicy(): void;
+    export type BluetoothFrameRequestOptions = {
+        responseType?: string;
+    };
+}
+
+declare module "oro:internal/bluetooth-uuid" {
+    /** Resolve Bluetooth SIG assigned numbers and names to canonical UUIDs. */
+    export class BluetoothUUID {
+        /** @param {number} alias @returns {string} */
+        static canonicalUUID(alias: number): string;
+        /** @param {string|number} value @returns {string} */
+        static getService(value: string | number): string;
+        /** @param {string|number} value @returns {string} */
+        static getCharacteristic(value: string | number): string;
+        /** @param {string|number} value @returns {string} */
+        static getDescriptor(value: string | number): string;
+    }
+}
+
+declare module "oro:internal/bluetooth-web" {
+    export type BluetoothPermissionDescriptor = {
+        name: "bluetooth";
+        deviceId?: string;
+        filters?: BluetoothDeviceFilter[];
+        optionalServices?: BluetoothUUIDValue[];
+        optionalManufacturerData?: number[];
+        acceptAllDevices?: boolean;
+    };
+    export type BluetoothUUIDValue = string | number;
+    export type BluetoothDataFilter = {
+        dataPrefix?: BufferSource | number[];
+        mask?: BufferSource | number[];
+        dataMask?: BufferSource | number[];
+    };
+    export type BluetoothDeviceFilter = {
+        services?: BluetoothUUIDValue[];
+        name?: string;
+        namePrefix?: string;
+        manufacturerData?: (BluetoothDataFilter & {
+            companyIdentifier: number;
+        })[];
+        serviceData?: (BluetoothDataFilter & {
+            service: BluetoothUUIDValue;
+        })[];
+    };
+    export type BluetoothRequestOptions = {
+        acceptAllDevices?: boolean;
+        filters?: BluetoothDeviceFilter[];
+        exclusionFilters?: BluetoothDeviceFilter[];
+        optionalServices?: BluetoothUUIDValue[];
+        optionalManufacturerData?: number[];
+        servicesMatch?: "all" | "any";
+        timeoutMs?: number;
+    };
+    export type WatchAdvertisementsOptions = {
+        signal?: AbortSignal;
+    };
+    export type BluetoothAdvertisingEventInit = {
+        device: BluetoothDevice;
+        uuids?: BluetoothUUIDValue[];
+        name?: string;
+        appearance?: number;
+        txPower?: number;
+        rssi?: number;
+        manufacturerData?: Iterable<[number, BufferSource]>;
+        serviceData?: Iterable<[BluetoothUUIDValue, BufferSource]>;
+    } & EventInit;
+    /** @typedef {{ name: 'bluetooth', deviceId?: string, filters?: BluetoothDeviceFilter[], optionalServices?: BluetoothUUIDValue[], optionalManufacturerData?: number[], acceptAllDevices?: boolean }} BluetoothPermissionDescriptor */
+    /** Capture a permission descriptor and read its current matching grants on demand.
+     * @param {BluetoothPermissionDescriptor} descriptor
+     */
+    export function bluetoothPermissionReader(descriptor: BluetoothPermissionDescriptor): () => Promise<{
+        state: any;
+        devices: any;
+    }>;
+    import { ValueEvent } from "oro:internal/bluetooth-events";
+    import { BluetoothUUID } from "oro:internal/bluetooth-uuid";
+    /**
+     * @typedef {{ signal?: AbortSignal }} WatchAdvertisementsOptions
+     * @typedef {{ device: BluetoothDevice, uuids?: BluetoothUUIDValue[], name?: string, appearance?: number, txPower?: number, rssi?: number, manufacturerData?: Iterable<[number, BufferSource]>, serviceData?: Iterable<[BluetoothUUIDValue, BufferSource]> } & EventInit} BluetoothAdvertisingEventInit
+     */
+    /** An advertisement received from a granted device. */
+    export class BluetoothAdvertisingEvent extends Event {
+        /**
+         * @param {string} type
+         * @param {BluetoothAdvertisingEventInit} init
+         */
+        constructor(type: string, init: BluetoothAdvertisingEventInit);
+        get device(): BluetoothDevice;
+        get uuids(): readonly string[];
+        /** @returns {string|null} */
+        get name(): string | null;
+        /** @returns {number|null} */
+        get appearance(): number | null;
+        /** @returns {number|null} */
+        get txPower(): number | null;
+        /** @returns {number|null} */
+        get rssi(): number | null;
+        get manufacturerData(): BluetoothManufacturerDataMap;
+        get serviceData(): BluetoothServiceDataMap;
+        #private;
+    }
+    /** A GATT descriptor belonging to a single characteristic instance. */
+    export class BluetoothRemoteGATTDescriptor {
+        /**
+         * @param {BluetoothRemoteGATTCharacteristic} characteristic
+         * @param {string} uuid
+         */
+        constructor(characteristic: BluetoothRemoteGATTCharacteristic, uuid: string);
+        get characteristic(): BluetoothRemoteGATTCharacteristic;
+        get uuid(): string;
+        get value(): DataView<ArrayBufferLike>;
+        /**
+         * Read the current descriptor value.
+         * @returns {Promise<DataView>}
+         */
+        readValue(): Promise<DataView>;
+        /**
+         * Write a descriptor and retain its acknowledged value.
+         * @param {BufferSource} value
+         * @returns {Promise<void>}
+         */
+        writeValue(value: BufferSource): Promise<void>;
+        #private;
+    }
+    /**
+     * The Web Bluetooth interface for the current application document.
+     */
+    export class Bluetooth extends DeviceEventTarget {
+        /** The device that caused this navigation, when supported by the navigation source.
+         * @returns {BluetoothDevice|null}
+         */
+        get referringDevice(): BluetoothDevice | null;
+        set onavailabilitychanged(value: ((event: ValueEvent) => void) | null);
+        /** @type {((event: ValueEvent) => void)|null} */
+        get onavailabilitychanged(): ((event: ValueEvent) => void) | null;
+        /**
+         * Open the native device chooser.
+         * @param {BluetoothRequestOptions} [options]
+         * @returns {Promise<BluetoothDevice>}
+         */
+        requestDevice(options?: BluetoothRequestOptions): Promise<BluetoothDevice>;
+        /**
+         * List devices granted to this application.
+         * @returns {Promise<BluetoothDevice[]>}
+         */
+        getDevices(): Promise<BluetoothDevice[]>;
+        /**
+         * Query the Bluetooth adapter.
+         * @returns {Promise<boolean>}
+         */
+        getAvailability(): Promise<boolean>;
+    }
+    /**
+     * A device granted to this application. A lost connection dispatches gattserverdisconnected.
+     */
+    export class BluetoothDevice extends DeviceEventTarget {
+        /**
+         * @param {object} [options]
+         * @param {string} [options.id]
+         * @param {string} [options.name]
+         * @param {string[]} [options.services]
+         * @param {any} [options.manufacturerData]
+         */
+        constructor({ id, name, services, manufacturerData }?: {
+            id?: string;
+            name?: string;
+            services?: string[];
+            manufacturerData?: any;
+        });
+        id: string;
+        name: string;
+        gatt: BluetoothRemoteGATTServer;
+        gattServer: BluetoothRemoteGATTServer;
+        uuids: string[];
+        manufacturerData: BluetoothManufacturerDataMap;
+        /** Whether the runtime is watching this device's advertisements. @returns {boolean} */
+        get watchingAdvertisements(): boolean;
+        /**
+         * Receive advertisements from this device until aborted or forgotten.
+         * @param {WatchAdvertisementsOptions} [options]
+         * @returns {Promise<void>}
+         */
+        watchAdvertisements({ signal }?: WatchAdvertisementsOptions): Promise<void>;
+        /**
+         * Revoke this device grant.
+         * @returns {Promise<void>}
+         */
+        forget(): Promise<void>;
+    }
+    /**
+     * The GATT connection for a granted device.
+     */
+    export class BluetoothRemoteGATTServer extends EventTarget {
+        constructor(device: any);
+        device: any;
+        connected: boolean;
+        _generation: number;
+        _services: Map<any, any>;
+        /**
+         * Connect to the remote GATT server.
+         * @returns {Promise<BluetoothRemoteGATTServer>}
+         */
+        connect(): Promise<BluetoothRemoteGATTServer>;
+        /**
+         * Release this document’s connection.
+         * @returns {void}
+         */
+        disconnect(): void;
+        /**
+         * Look up a granted primary service.
+         * @param {BluetoothUUIDValue} uuid
+         * @returns {Promise<BluetoothRemoteGATTService>}
+         */
+        getPrimaryService(uuid: BluetoothUUIDValue): Promise<BluetoothRemoteGATTService>;
+        /**
+         * List granted primary services.
+         * @param {BluetoothUUIDValue} [uuid]
+         * @returns {Promise<BluetoothRemoteGATTService[]>}
+         */
+        getPrimaryServices(uuid?: BluetoothUUIDValue): Promise<BluetoothRemoteGATTService[]>;
+    }
+    /**
+     * A primary GATT service on a connected device.
+     */
+    export class BluetoothRemoteGATTService extends ServiceEventTarget {
+        constructor(server: any, uuid: any, primary?: boolean);
+        device: any;
+        uuid: string;
+        isPrimary: boolean;
+        _generation: any;
+        /**
+         * Discover the services directly included by this service.
+         * @param {BluetoothUUIDValue} [uuid]
+         * @returns {Promise<BluetoothRemoteGATTService[]>}
+         */
+        getIncludedServices(uuid?: BluetoothUUIDValue): Promise<BluetoothRemoteGATTService[]>;
+        /**
+         * Discover the first directly included service of the given type.
+         * @param {BluetoothUUIDValue} uuid
+         * @returns {Promise<BluetoothRemoteGATTService>}
+         */
+        getIncludedService(uuid: BluetoothUUIDValue): Promise<BluetoothRemoteGATTService>;
+        /**
+         * Look up a characteristic.
+         * @param {BluetoothUUIDValue} uuid
+         * @returns {Promise<BluetoothRemoteGATTCharacteristic>}
+         */
+        getCharacteristic(uuid: BluetoothUUIDValue): Promise<BluetoothRemoteGATTCharacteristic>;
+        /**
+         * List matching characteristics.
+         * @param {BluetoothUUIDValue} [uuid]
+         * @returns {Promise<BluetoothRemoteGATTCharacteristic[]>}
+         */
+        getCharacteristics(uuid?: BluetoothUUIDValue): Promise<BluetoothRemoteGATTCharacteristic[]>;
+    }
+    /**
+     * A remote characteristic. Notifications update its value and dispatch characteristicvaluechanged.
+     */
+    export class BluetoothRemoteGATTCharacteristic extends CharacteristicEventTarget {
+        constructor(service: any, uuid: any);
+        service: any;
+        uuid: string;
+        properties: Readonly<{
+            broadcast: false;
+            read: false;
+            writeWithoutResponse: false;
+            write: false;
+            notify: false;
+            indicate: false;
+            authenticatedSignedWrites: false;
+            reliableWrite: false;
+            writableAuxiliaries: false;
+        }>;
+        /** Most recently read or notified value. @returns {DataView|null} */
+        get value(): DataView | null;
+        /**
+         * Discover matching descriptors on this characteristic.
+         * @param {BluetoothUUIDValue} [uuid]
+         * @returns {Promise<BluetoothRemoteGATTDescriptor[]>}
+         */
+        getDescriptors(uuid?: BluetoothUUIDValue): Promise<BluetoothRemoteGATTDescriptor[]>;
+        /**
+         * Discover the first descriptor of the given type.
+         * @param {BluetoothUUIDValue} uuid
+         * @returns {Promise<BluetoothRemoteGATTDescriptor>}
+         */
+        getDescriptor(uuid: BluetoothUUIDValue): Promise<BluetoothRemoteGATTDescriptor>;
+        /**
+         * Read the current characteristic value.
+         * @returns {Promise<DataView>}
+         */
+        readValue(): Promise<DataView>;
+        /**
+         * Write a characteristic value.
+         * @param {BufferSource} value
+         * @returns {Promise<void>}
+         */
+        writeValue(value: BufferSource): Promise<void>;
+        /**
+         * @param {BufferSource} value
+         * @returns {Promise<void>}
+         */
+        writeValueWithResponse(value: BufferSource): Promise<void>;
+        /**
+         * @param {BufferSource} value
+         * @returns {Promise<void>}
+         */
+        writeValueWithoutResponse(value: BufferSource): Promise<void>;
+        /**
+         * Subscribe to characteristic updates.
+         * @returns {Promise<BluetoothRemoteGATTCharacteristic>}
+         */
+        startNotifications(): Promise<BluetoothRemoteGATTCharacteristic>;
+        /**
+         * Unsubscribe from characteristic updates.
+         * @returns {Promise<BluetoothRemoteGATTCharacteristic>}
+         */
+        stopNotifications(): Promise<BluetoothRemoteGATTCharacteristic>;
+    }
+    /**
+     * Manufacturer identifiers and their advertised byte values.
+     * @extends {BluetoothDataMap<number>}
+     */
+    export class BluetoothManufacturerDataMap extends BluetoothDataMap<number> {
+        /** @param {Iterable<[K, DataView]>} [entries] */
+        constructor(entries?: Iterable<[number, DataView<ArrayBufferLike>]>);
+        get(key: any): DataView<ArrayBufferLike>;
+        has(key: any): boolean;
+    }
+    /**
+     * Service UUIDs and their advertised byte values.
+     * @extends {BluetoothDataMap<string>}
+     */
+    export class BluetoothServiceDataMap extends BluetoothDataMap<string> {
+        /** @param {Iterable<[K, DataView]>} [entries] */
+        constructor(entries?: Iterable<[string, DataView<ArrayBufferLike>]>);
+    }
+    import { DeviceEventTarget } from "oro:internal/bluetooth-events";
+    import { ServiceEventTarget } from "oro:internal/bluetooth-events";
+    import { CharacteristicEventTarget } from "oro:internal/bluetooth-events";
+    /** @template K */
+    class BluetoothDataMap<K> {
+        /** @param {Iterable<[K, DataView]>} [entries] */
+        constructor(entries?: Iterable<[K, DataView]>);
+        get size(): number;
+        /** @param {K} key */
+        get(key: K): DataView<ArrayBufferLike>;
+        /** @param {K} key */
+        has(key: K): boolean;
+        entries(): MapIterator<[K, DataView<ArrayBufferLike>]>;
+        keys(): MapIterator<K>;
+        values(): MapIterator<DataView<ArrayBufferLike>>;
+        /**
+         * @param {(value: DataView, key: K, map: BluetoothDataMap<K>) => void} callback
+         * @param {unknown} [thisArg]
+         */
+        forEach(callback: (value: DataView, key: K, map: BluetoothDataMap<K>) => void, thisArg?: unknown): void;
+        [Symbol.iterator](): MapIterator<[K, DataView<ArrayBufferLike>]>;
+        #private;
+    }
+    export { ValueEvent, BluetoothUUID };
+}
+
 declare module "oro:internal/permissions" {
     /**
      * Query for a permission status.
      * The Android-only `local-network` permission reports access to LAN hosts.
      * On Android versions or app targets below API 37 it is already granted.
-     * @param {PermissionDescriptor} descriptor
+     * @param {PermissionDescriptor|import('./bluetooth-web.js').BluetoothPermissionDescriptor} descriptor
      * @param {object=} [options]
      * @param {?AbortSignal} [options.signal = null]
      * @return {Promise<PermissionStatus>}
      */
-    export function query(descriptor: PermissionDescriptor, options?: object | undefined, ...args: any[]): Promise<PermissionStatus>;
+    export function query(descriptor: PermissionDescriptor | import("oro:internal/bluetooth-web").BluetoothPermissionDescriptor, options?: object | undefined, ...args: any[]): Promise<PermissionStatus>;
     /**
      * Request a permission to be granted.
      * Request Android's `local-network` permission before connecting to LAN hosts.
@@ -21992,6 +22446,17 @@ declare module "oro:internal/permissions" {
      * @ignore
      */
     export const types: Enumeration;
+    /** The matching device grants and permission state for a Bluetooth descriptor. */
+    export class BluetoothPermissionResult extends PermissionStatus {
+        /** @ignore */
+        constructor(snapshot: any, read: any);
+        get state(): any;
+        /** @returns {readonly import('./bluetooth-web.js').BluetoothDevice[]} */
+        get devices(): readonly import("oro:internal/bluetooth-web").BluetoothDevice[];
+        /** @ignore */
+        refresh(): Promise<void>;
+        #private;
+    }
     const _default: any;
     export default _default;
     export type PermissionDescriptor = {
@@ -26344,83 +26809,6 @@ declare module "oro:child_process/worker" {
     export {};
 }
 
-declare module "oro:internal/bluetooth-web" {
-    export class Bluetooth extends EventTarget {
-        requestDevice(options?: {}): Promise<BluetoothDevice>;
-        getDevices(): Promise<any[]>;
-        getAvailability(): Promise<boolean>;
-    }
-    export class BluetoothDevice extends EventTarget {
-        /**
-         * @param {object} [options]
-         * @param {string} [options.id]
-         * @param {string} [options.name]
-         * @param {string[]} [options.services]
-         * @param {any} [options.manufacturerData]
-         */
-        constructor({ id, name, services, manufacturerData }?: {
-            id?: string;
-            name?: string;
-            services?: string[];
-            manufacturerData?: any;
-        });
-        id: string;
-        name: string;
-        gatt: BluetoothRemoteGATTServer;
-        gattServer: BluetoothRemoteGATTServer;
-        uuids: string[];
-        manufacturerData: BluetoothManufacturerDataMap;
-        watchAdvertisements(): Promise<this>;
-        forget(): Promise<this>;
-    }
-    export class BluetoothRemoteGATTServer extends EventTarget {
-        constructor(device: any);
-        device: any;
-        connected: boolean;
-        connect(): Promise<this>;
-        disconnect(): void;
-        getPrimaryService(uuid: any): Promise<BluetoothRemoteGATTService>;
-        getPrimaryServices(uuid: any): Promise<any>;
-    }
-    export class BluetoothRemoteGATTService extends EventTarget {
-        constructor(server: any, uuid: any, primary?: boolean);
-        device: any;
-        uuid: string;
-        isPrimary: boolean;
-        getCharacteristic(uuid: any): Promise<BluetoothRemoteGATTCharacteristic>;
-        getCharacteristics(uuid: any): Promise<any>;
-    }
-    export class BluetoothRemoteGATTCharacteristic extends EventTarget {
-        constructor(service: any, uuid: any);
-        service: any;
-        uuid: string;
-        properties: Readonly<{
-            broadcast: false;
-            read: false;
-            writeWithoutResponse: false;
-            write: false;
-            notify: false;
-            indicate: false;
-            authenticatedSignedWrites: false;
-            reliableWrite: false;
-            writableAuxiliaries: false;
-        }>;
-        readValue(): Promise<DataView<any>>;
-        value: DataView<any>;
-        writeValue(value: any): Promise<void>;
-        writeValueWithResponse(value: any): Promise<void>;
-        writeValueWithoutResponse(value: any): Promise<void>;
-        startNotifications(): Promise<this>;
-        stopNotifications(): Promise<this>;
-    }
-    export class BluetoothManufacturerDataMap extends Map<any, any> {
-        constructor(entries: any);
-        set(key: any, value: any): this;
-        get(key: any): any;
-        has(key: any): boolean;
-    }
-}
-
 declare module "oro:internal/callsite" {
     /**
      * Creates an ordered and link array of `CallSite` instances from a
@@ -28484,7 +28872,22 @@ declare interface Window {
   ): void
 }
 
+declare const BluetoothUUID: typeof import('oro:internal/bluetooth-uuid').BluetoothUUID
+
+type BluetoothAdvertisingEvent = import('oro:internal/bluetooth-web').BluetoothAdvertisingEvent
+declare const BluetoothAdvertisingEvent: typeof import('oro:internal/bluetooth-web').BluetoothAdvertisingEvent
+
+type BluetoothRemoteGATTDescriptor = import('oro:internal/bluetooth-web').BluetoothRemoteGATTDescriptor
+declare const BluetoothRemoteGATTDescriptor: typeof import('oro:internal/bluetooth-web').BluetoothRemoteGATTDescriptor
+
+type BluetoothManufacturerDataMap = import('oro:internal/bluetooth-web').BluetoothManufacturerDataMap
+declare const BluetoothManufacturerDataMap: typeof import('oro:internal/bluetooth-web').BluetoothManufacturerDataMap
+
+type BluetoothServiceDataMap = import('oro:internal/bluetooth-web').BluetoothServiceDataMap
+declare const BluetoothServiceDataMap: typeof import('oro:internal/bluetooth-web').BluetoothServiceDataMap
+
 declare interface Navigator {
+  readonly bluetooth?: import('oro:internal/bluetooth-web').Bluetooth
   readonly usb?: import('oro:usb').NavigatorUSB
 }
 
@@ -28492,7 +28895,16 @@ declare interface WorkerNavigator {
   readonly usb?: Omit<import('oro:usb').NavigatorUSB, 'requestDevice'>
 }
 
+type BluetoothPermissionResult = import('oro:internal/permissions').BluetoothPermissionResult
+declare const BluetoothPermissionResult: typeof import('oro:internal/permissions').BluetoothPermissionResult
+
+type ValueEvent = import('oro:internal/bluetooth-events').ValueEvent
+declare const ValueEvent: typeof import('oro:internal/bluetooth-events').ValueEvent
+
 declare interface Permissions {
+  query(
+    descriptor: import('oro:internal/bluetooth-web').BluetoothPermissionDescriptor
+  ): Promise<import('oro:internal/permissions').BluetoothPermissionResult>
   query(
     descriptor: { name: 'usb' } & Pick<import('oro:usb').USBDeviceRequestOptions, 'filters' | 'exclusionFilters'>
   ): Promise<PermissionStatus & { readonly devices: readonly import('oro:usb').USBDevice[] }>

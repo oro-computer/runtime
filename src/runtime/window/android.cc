@@ -3,6 +3,7 @@
 #include "../crypto.hh"
 #include "../runtime.hh"
 #include "../javascript.hh"
+#include "../ipc/bluetooth_routes.hh"
 
 #include "../window.hh"
 
@@ -749,6 +750,88 @@ extern "C" {
         callback(JSON::Number(number));
       }
     }
+  }
+
+  jstring ANDROID_EXTERNAL(window, Window, claimBluetoothFrame) (
+    JNIEnv* env, jobject, jint index, jstring challenge, jstring origin, jboolean mainFrame, jobject reply
+  ) {
+    const auto app = App::sharedApplication();
+    const auto window = app ? app->runtime.windowManager.getWindow(index) : nullptr;
+    const auto key = android::StringWrap(env, challenge).str();
+    JSON::Object response;
+    if (window && window->bridge) {
+      const auto jvm = app->runtime.android.jvm;
+      const auto reference = env->NewGlobalRef(reply);
+      if (!reference) return nullptr;
+      std::shared_ptr<_jobject> channel(reference, [jvm](jobject object) {
+        android::JNIEnvironmentAttachment attachment(jvm);
+        if (auto env = attachment.env) {
+          CallVoidClassMethodFromAndroidEnvironment(env, object, "close", "()V");
+          env->DeleteGlobalRef(object);
+        }
+      });
+      response = window->bridge->claimBluetoothFrame(key, android::StringWrap(env, origin).str(), mainFrame == JNI_TRUE,
+        [channel, jvm](const String& message) {
+          android::JNIEnvironmentAttachment attachment(jvm);
+          if (auto env = attachment.env) {
+            const auto value = android::StringWrap(env, message).j_str();
+            CallVoidClassMethodFromAndroidEnvironment(env, channel.get(), "send", "(Ljava/lang/String;)V", value);
+            env->DeleteLocalRef(value);
+          }
+        });
+    }
+    response.set("challenge", key);
+    return android::StringWrap(env, response.str()).j_str();
+  }
+
+  jstring ANDROID_EXTERNAL(window, Window, requestBluetoothFrame) (
+    JNIEnv* env, jobject, jint index, jstring token, jstring source, jstring body
+  ) {
+    const auto app = App::sharedApplication();
+    const auto window = app ? app->runtime.windowManager.getWindow(index) : nullptr;
+    const auto bridge = window ? window->bridge : nullptr;
+    const auto capability = android::StringWrap(env, token).str();
+    const auto document = bridge ? bridge->bluetoothDocumentForToken(capability) : 0;
+    String id;
+    try {
+      const auto request = JSON::parse(android::StringWrap(env, body).str()).as<JSON::Object>();
+      id = request.get("id").as<JSON::String>().value();
+      const auto command = request.get("command").as<JSON::String>().value();
+      if (!document || document == bridge->usbDocument.load() ||
+          bridge->hardwareOrigin(document) != android::StringWrap(env, source).str() ||
+          !ipc::isBluetoothDeviceRoute(command) || id.empty() || id.size() > 16 ||
+          id.find_first_not_of("0123456789") != String::npos) throw std::invalid_argument("Invalid frame operation");
+      String uri = "ipc://" + command + "?document=" + capability + "&index=" + std::to_string(index) +
+        "&seq=B" + std::to_string(document) + "-" + id;
+      const auto& params = request.get("params").as<JSON::Object>();
+      for (const auto& [key, value] : params) {
+        if (key == "document" || key == "index" || key == "seq") throw std::invalid_argument("Reserved parameter");
+        uri += "&" + url::encodeURIComponent(key) + "=" + url::encodeURIComponent(value.as<JSON::String>().value());
+      }
+      const auto hex = request.get("bytes").as<JSON::String>().value();
+      if (hex.size() > 1024 || hex.size() % 2 || hex.find_first_not_of("0123456789abcdef") != String::npos) {
+        throw std::invalid_argument("Invalid Bluetooth value");
+      }
+      const auto bytes = bytes::decodeHexString(hex);
+      SharedPointer<unsigned char[]> payload;
+      if (!bytes.empty()) {
+        payload.reset(new unsigned char[bytes.size()]);
+        memcpy(payload.get(), bytes.data(), bytes.size());
+      }
+      const auto weak = bridge->weak_from_this();
+      if (bridge->router.invoke(uri, payload, bytes.size(), [weak, document, id](ipc::Result result) {
+        if (auto bridge = weak.lock()) {
+          JSON::Object detail = JSON::Object::Entries{{"reply", id}, {"result", result.json()}};
+          const auto& response = result.queuedResponse;
+          if (response.body && response.length <= 512) {
+            detail.set("bytes", bytes::encodeHexString(String(reinterpret_cast<const char*>(response.body.get()), response.length)));
+          }
+          bridge->emitToDocument(document, "bluetooth.frameresponse", detail);
+        }
+      })) return env->NewStringUTF("");
+    } catch (const std::exception&) {}
+    const JSON::Object failure = JSON::Object::Entries{{"id", std::to_string(document)}, {"reply", id}, {"error", true}};
+    return android::StringWrap(env, failure.str()).j_str();
   }
 
   void ANDROID_EXTERNAL(window, Window, setUSBDocument) (
