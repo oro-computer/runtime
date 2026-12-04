@@ -142,8 +142,11 @@ test('Bluetooth filters, stable grants and revocation', async t => {
 test('native Bluetooth routes require a committed document and a saved grant', async t => {
   const { request } = await import('oro:ipc')
   const document = globalThis.__oroUSBDocument
-  const granted = await request('bluetooth.getDevices', { document })
-  t.ok(Array.isArray(granted.data?.devices), 'the committed application document can enumerate its grants')
+  for (const route of ['bluetooth.getDevices', 'bluetooth.getdevices']) {
+    const { data, err } = await request(route, { document })
+    t.ifError(err, `the committed application document can call ${route}`)
+    t.ok(Array.isArray(data?.devices), `${route} returns the document's grants`)
+  }
   const invalid = await request('bluetooth.getDevices', { document: '' })
   t.equal(invalid.err?.name, 'SecurityError', 'enumeration rejects without document ownership')
   const ungranted = await request('bluetooth.gatt.connect', {

@@ -16,14 +16,13 @@ namespace oro::runtime::ipc {
   }
 
   static void attributeRequest (
-    Bluetooth& service, const Bluetooth::Client& client, const Bluetooth::Grant& grant,
+    const String& route, Bluetooth& service, const Bluetooth::Client& client, const Bluetooth::Grant& grant,
     const Message& message, const Bluetooth::Callback& complete, const Function<bool()>& current,
     const String& serviceId, const String& characteristicId
   ) {
     const auto fail = [&](const String& name, const String& detail) {
       complete(message.seq, JSON::Object::Entries{{"err", JSON::Object::Entries{{"name", name}, {"type", name}, {"message", detail}}}}, {});
     };
-    const auto& route = message.name;
     const auto& seq = message.seq;
     const auto& address = grant.address;
     const auto uuid = Bluetooth::normalizeUUID(message.get("service"));
@@ -34,10 +33,10 @@ namespace oro::runtime::ipc {
       return fail("TypeError", "Invalid Bluetooth attribute identifier");
     }
     using Action = Bluetooth::AttributeAction;
-    const bool included = route == "bluetooth.service.getIncludedServices";
-    const bool descriptors = route == "bluetooth.characteristic.getDescriptors";
-    const bool descriptorRead = route == "bluetooth.descriptor.readValue";
-    const bool descriptorWrite = route == "bluetooth.descriptor.writeValue";
+    const bool included = route == "service.getIncludedServices";
+    const bool descriptors = route == "characteristic.getDescriptors";
+    const bool descriptorRead = route == "descriptor.readValue";
+    const bool descriptorWrite = route == "descriptor.writeValue";
     if (included || descriptors || descriptorRead || descriptorWrite) {
       const String filter = message.get(included ? "includedService" : "descriptor");
       const auto type = Bluetooth::normalizeUUID(filter);
@@ -73,10 +72,10 @@ namespace oro::runtime::ipc {
         complete(seq, JSON::Object::Entries{{"data", visible}}, body);
       });
     }
-    const bool write = route == "bluetooth.characteristic.writeValue";
-    const bool services = route == "bluetooth.gatt.getPrimaryServices" || route == "bluetooth.gatt.getPrimaryService";
-    const bool characteristics = route == "bluetooth.service.getCharacteristics" || route == "bluetooth.service.getCharacteristic";
-    const bool single = route == "bluetooth.gatt.getPrimaryService" || route == "bluetooth.service.getCharacteristic";
+    const bool write = route == "characteristic.writeValue";
+    const bool services = route == "gatt.getPrimaryServices" || route == "gatt.getPrimaryService";
+    const bool characteristics = route == "service.getCharacteristics" || route == "service.getCharacteristic";
+    const bool single = route == "gatt.getPrimaryService" || route == "service.getCharacteristic";
     if (((!services || single || !uuid.empty()) && !grant.services.contains(uuid)) || Bluetooth::blocked(uuid) ||
         Bluetooth::blocked(characteristic, write)) {
       return fail("SecurityError", "Bluetooth attribute access was not granted");
@@ -126,7 +125,7 @@ namespace oro::runtime::ipc {
           const auto id = instanceIds[0].as<JSON::String>().value();
           if (resolveService || resolveCharacteristic) {
             service.loop.dispatch([=, &service] {
-              attributeRequest(service, client, grant, message, complete, current,
+              attributeRequest(route, service, client, grant, message, complete, current,
                 resolveService ? id : serviceId, resolveService ? characteristicId : id);
             });
             return;
@@ -142,38 +141,29 @@ namespace oro::runtime::ipc {
       if (listServices) return service.gattGetPrimaryServices(seq, address, uuid, filter);
       return service.serviceGetCharacteristics(seq, address, serviceId, characteristic, filter);
     }
-    if (route == "bluetooth.characteristic.readValue") return service.characteristicReadValue(seq, address, serviceId, characteristicId, complete);
+    if (route == "characteristic.readValue") return service.characteristicReadValue(seq, address, serviceId, characteristicId, complete);
     if (write) {
       if (message.buffer.size() > 512) return fail("InvalidModificationError", "Characteristic values are limited to 512 bytes");
       bytes::Buffer payload(message.buffer.size());
       if (payload.size()) memcpy(payload.data(), message.buffer.data(), payload.size());
       return service.characteristicWriteValue(seq, address, serviceId, characteristicId, payload, message.get("writeWithoutResponse") == "true", complete);
     }
-    service.notifications(client, grant, serviceId, characteristicId, route == "bluetooth.characteristic.startNotifications", complete);
+    service.notifications(client, grant, serviceId, characteristicId, route == "characteristic.startNotifications", complete);
   }
 
-  static void bluetoothRequest (const Message message, Router* router, Router::ReplyCallback reply) {
+  static void bluetoothRequest (const String& route, const Message& message, Router* router, Router::ReplyCallback reply) {
     const auto owner = router->bridge.weak_from_this();
     auto* runtime = router->bridge.getRuntime();
-    if (message.name == "bluetooth.closeFrame") {
-      router->bridge.closeBluetoothFrame(message.get("document"));
-      return reply(Result::Data{message, JSON::Object{}});
-    }
-    if (message.name == "bluetooth.openFrame" && runtime) {
-      const auto frame = router->bridge.openBluetoothFrame(message.get("document"), message.get("ownerChannel") == "true");
-      if (!frame.has("id")) return reply(error(message, "SecurityError", "Bluetooth frame unavailable"));
-      return reply(Result::Data{message, frame});
-    }
     const auto document = router->bridge.bluetoothDocumentForToken(message.get("document"));
     const Bluetooth::Client client{document, router->bridge.hardwareOrigin(document), router->bridge.index};
     if (!runtime || client.origin.empty() || !runtime->hasPermission("bluetooth")) {
-      if (message.name == "bluetooth.queryPermission") {
+      if (route == "queryPermission") {
         return reply(Result::Data{message, JSON::Object::Entries{{"state", "denied"}, {"devices", JSON::Array{}}}});
       }
       return reply(error(message, "SecurityError", "Bluetooth requires an eligible application document"));
     }
     auto& service = runtime->services.bluetooth;
-    service.loop.dispatch([owner, client, message, reply, &service] {
+    service.loop.dispatch([owner, client, route, message, reply, &service] {
       const auto current = [owner, client] {
         const auto bridge = owner.lock();
         return bridge && bridge->hardwareOrigin(client.document) == client.origin && bridge->getRuntime()->hasPermission("bluetooth");
@@ -184,17 +174,16 @@ namespace oro::runtime::ipc {
         reply(Result{message.seq, message, json, queued});
       };
 
-      const auto& route = message.name;
-      if (route == "bluetooth.observeAvailability" || route == "bluetooth.unobserveAvailability") {
+      if (route == "observeAvailability" || route == "unobserveAvailability") {
         const auto id = message.get("observer");
         if (id.empty() || id.size() > 64) return reply(error(message, "TypeError", "Invalid Bluetooth observer ID"));
-        return service.observeAvailability(client, id, route == "bluetooth.observeAvailability", complete);
+        return service.observeAvailability(client, id, route == "observeAvailability", complete);
       }
-      if (route == "bluetooth.getAvailability") return service.getAvailability(message.seq, complete);
-      if (route == "bluetooth.getDevices") {
+      if (route == "getAvailability") return service.getAvailability(message.seq, complete);
+      if (route == "getDevices") {
         return reply(Result::Data{message, JSON::Object::Entries{{"devices", service.grantedDevices(client)}}});
       }
-      if (route == "bluetooth.queryPermission") {
+      if (route == "queryPermission") {
         Bluetooth::ParsedRequestDeviceOptions filters;
         std::optional<String> id;
         JSON::Object invalid;
@@ -214,7 +203,7 @@ namespace oro::runtime::ipc {
         }
         return reply(Result::Data{message, JSON::Object::Entries{{"devices", service.grantedDevices(client, &filters, id)}}});
       }
-      if (route == "bluetooth.requestDevice") {
+      if (route == "requestDevice") {
         JSON::Any options;
         try {
           options = JSON::parse(message.get("options"));
@@ -225,18 +214,18 @@ namespace oro::runtime::ipc {
       }
       const auto grant = service.getGrant(client, message.get("deviceId"));
       if (!grant) return reply(error(message, "SecurityError", "Bluetooth device access was not granted"));
-      if (route == "bluetooth.device.forget") {
+      if (route == "device.forget") {
         if (!service.forget(client, grant->id)) return reply(error(message, "OperationError", "Could not revoke Bluetooth access"));
         service.releaseGrant(client, *grant);
         return reply(Result::Data{message, JSON::Object{}});
       }
-      if (route == "bluetooth.device.watchAdvertisements" || route == "bluetooth.device.unwatchAdvertisements") {
-        return service.watch(client, *grant, route == "bluetooth.device.watchAdvertisements", complete);
+      if (route == "device.watchAdvertisements" || route == "device.unwatchAdvertisements") {
+        return service.watch(client, *grant, route == "device.watchAdvertisements", complete);
       }
-      if (route == "bluetooth.gatt.connect") return service.connect(client, *grant, complete);
-      if (route == "bluetooth.gatt.disconnect") return service.disconnect(client, *grant, complete);
-      service.runAttribute(client, *grant, [&service, client, grant, message](auto done, auto currentOperation) {
-        attributeRequest(service, client, *grant, message, done, currentOperation,
+      if (route == "gatt.connect") return service.connect(client, *grant, complete);
+      if (route == "gatt.disconnect") return service.disconnect(client, *grant, complete);
+      service.runAttribute(client, *grant, [&service, client, grant, route, message](auto done, auto currentOperation) {
+        attributeRequest(route, service, client, *grant, message, done, currentOperation,
           message.get("serviceInstanceId"), message.get("characteristicInstanceId"));
       }, complete);
     });
@@ -256,10 +245,21 @@ namespace oro::runtime::ipc {
   }
 
   void mapBluetoothRoutes (Router& router) {
-    router.map("bluetooth.openFrame", bluetoothRequest);
-    router.map("bluetooth.closeFrame", bluetoothRequest);
+    router.map("bluetooth.openFrame", [](const Message message, Router* router, Router::ReplyCallback reply) {
+      if (!router->bridge.getRuntime()) return reply(error(message, "SecurityError", "Bluetooth requires an eligible application document"));
+      const auto frame = router->bridge.openBluetoothFrame(message.get("document"), message.get("ownerChannel") == "true");
+      if (!frame.has("id")) return reply(error(message, "SecurityError", "Bluetooth frame unavailable"));
+      reply(Result::Data{message, frame});
+    });
+    router.map("bluetooth.closeFrame", [](const Message message, Router* router, Router::ReplyCallback reply) {
+      router->bridge.closeBluetoothFrame(message.get("document"));
+      reply(Result::Data{message, JSON::Object{}});
+    });
+    // WebView2 normalizes the IPC hostname, so dispatch using the registered spelling.
     for (const auto& route : deviceRoutes) {
-      router.map(String("bluetooth.") + route, bluetoothRequest);
+      router.map(String("bluetooth.") + route, [route](const Message message, Router* router, Router::ReplyCallback reply) {
+        bluetoothRequest(route, message, router, std::move(reply));
+      });
     }
   }
 }
