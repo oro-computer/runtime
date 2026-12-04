@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
+import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import path from 'node:path'
@@ -16,6 +17,19 @@ const compile = source.slice(source.indexOf('  const String& Preload::compile ()
 const declaration = read('src/runtime/webview/preload.hh').replace(/^#include[^\n]*$/gm, '')
 const windowSource = read('src/runtime/window/win.cc')
 const windowFeatures = windowSource.match(/auto preloadUserScriptSource = webview::Preload::compile\(\{\s*\.features = (webview::Preload::Options::Features \{[\s\S]*?\n\s*\}),/)[1]
+
+test('the libsodium preload evaluates synchronously and exposes its ready promise', async () => {
+  const specifier = '../../api/crypto/sodium.js'
+  // Synchronous ESM loading rejects a graph containing top-level await, even
+  // when the await is inside a Node-only branch that a WebView would skip.
+  const { default: sodium } = process.features.require_module
+    ? createRequire(import.meta.url)(specifier)
+    : await import(specifier)
+  assert.equal(sodium.to_hex(Uint8Array.of(0, 255)), '00ff')
+  await sodium.ready
+  assert.equal(sodium.to_hex(sodium.crypto_hash_sha256(new Uint8Array())),
+    'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855')
+})
 
 for (const windows of [true, false]) {
   test(`Generated ${windows ? 'Windows' : 'WebKit'} preloads import the runtime from the expected URLs`, {

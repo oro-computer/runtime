@@ -261,6 +261,15 @@ namespace oro::runtime::window {
 
     configuration.defaultWebpagePreferences.allowsContentJavaScript = YES;
 
+  #if ORO_RUNTIME_PLATFORM_MACOS && __MAC_OS_X_VERSION_MAX_ALLOWED >= 140000
+    if (options.headless) {
+      if (@available(macOS 14.0, *)) {
+        // Headless windows still need WebKit to deliver IPC events and timers.
+        preferences.inactiveSchedulingPolicy = WKInactiveSchedulingPolicyNone;
+      }
+    }
+  #endif
+
     #if ORO_RUNTIME_PLATFORM_IOS
       configuration.allowsInlineMediaPlayback = YES;
     #endif

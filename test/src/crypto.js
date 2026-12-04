@@ -73,6 +73,10 @@ test('crypto', async (t) => {
     32,
     'crypto.createDigest returns a buffer of the correct length'
   )
+
+  await crypto.ready
+  const sodiumDigest = crypto.sodium.crypto_hash_sha256(new Uint8Array(32))
+  t.equal(crypto.sodium.to_hex(sodiumDigest), digest.toString('hex'), 'libsodium and WebCrypto produce the same SHA-256 digest')
 })
 
 test('crypto.rand64', (t) => {

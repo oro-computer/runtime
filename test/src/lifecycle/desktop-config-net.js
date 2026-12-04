@@ -18,15 +18,15 @@ if (process.env.ORO_LIFECYCLE_TEST_STRICT) {
       const dgram = await import('oro:dgram')
       const application = (await import('oro:application')).default
       const address = '127.0.0.1'
-      const port = 45321
 
       const server = dgram.createSocket({ type: 'udp4', reuseAddr: true })
       const client = dgram.createSocket('udp4')
 
       await new Promise((resolve, reject) => {
         server.once('error', reject)
-        server.bind(port, address, resolve)
+        server.bind(0, address, resolve)
       })
+      const { port } = server.address()
 
       // baseline: ensure receive works
       const got1 = new Promise((resolve, reject) => {
@@ -103,14 +103,14 @@ if (process.env.ORO_LIFECYCLE_TEST_STRICT) {
       const net = await import('oro:net')
       const application = (await import('oro:application')).default
       const address = '127.0.0.1'
-      const port = 45322
 
       // server
       const server = net.createServer()
       await new Promise((resolve, reject) => {
         server.once('error', reject)
-        server.listen({ port, host: address }, resolve)
+        server.listen({ port: 0, host: address }, resolve)
       })
+      const { port } = server.address()
 
       // accept and capture data
       let serverSocket = null

@@ -32,7 +32,6 @@ using oro::runtime::webview::hasPinsForHost;
 #include <CommonCrypto/CommonDigest.h>
 
 @implementation ORONavigationDelegate
-#if ORO_RUNTIME_PLATFORM_MACOS
 - (void) webView: (WKWebView*) webview didStartProvisionalNavigation: (WKNavigation*) navigation {
   if (self.navigator) self.navigator->bridge.setUSBDocument("");
 }
@@ -45,7 +44,6 @@ using oro::runtime::webview::hasPinsForHost;
 - (void) webViewWebContentProcessDidTerminate: (WKWebView*) webview {
   if (self.navigator) self.navigator->bridge.setUSBDocument("");
 }
-#endif
 
 - (void) webView: (WKWebView*) webview
   didFailNavigation: (WKNavigation*) navigation

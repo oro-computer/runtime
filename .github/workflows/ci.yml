@@ -996,7 +996,7 @@ jobs:
         run: |
           diagnostics="$RUNNER_TEMP/macos-failure-logs"
           mkdir -p "$diagnostics"
-          ps -axo pid,ppid,state,command > "$diagnostics/processes.txt"
+          ps -axo pid,ppid,state,%cpu,time,command > "$diagnostics/processes.txt"
           # Timed-out apps can remain alive until job cleanup. Sample them
           # before the simulator step, since a hang produces no crash report.
           app_pids="$(pgrep -f '/oro-runtime-javascript-tests-dev.app/Contents/MacOS/oro-runtime-javascript-tests-dev' || true)"
@@ -1005,6 +1005,14 @@ jobs:
               sample "$app_pid" 5 10 -file "$diagnostics/desktop-$app_pid.sample.txt" || true
             fi
           done <<< "$app_pids"
+          # WebKit runs JavaScript in separate XPC processes parented by launchd.
+          # Capture those stacks too when the app is waiting in its event loop.
+          while read -r pid; do
+            if [[ -n "$pid" ]]; then
+              sample "$pid" 5 10 -file "$diagnostics/webcontent-$pid.sample.txt" &
+            fi
+          done < <(pgrep -U "$(id -u)" -f '/com\.apple\.WebKit\.WebContent$' || true)
+          wait
 
       - name: Run child process integration tests
         if: ${{ always() && matrix.test_child_process && steps.smoke-test.outcome == 'success' }}
