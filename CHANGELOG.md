@@ -6,6 +6,57 @@ a patch release.
 
 ## [Unreleased]
 
+### Build and release
+
+- Fix Windows error 206 when compiling `iroh-blobs` in CI, release builds, and
+  npm packaging. These workflows now use sccache 0.20.0, which passes long
+  Rust compiler argument lists through response files.
+
+## [0.2.2] - 2026-12-04
+
+### WebUSB
+
+- Use `navigator.usb` or `oro:usb` to inspect configurations and endpoints,
+  claim interfaces, and perform control, bulk, interrupt, and isochronous
+  transfers on Linux, macOS, Windows, and USB-host Android devices.
+  `clearHalt()` recovers stalled endpoints.
+- **After upgrading, users must select previously auto-granted devices again.**
+  New grants require a user gesture and approval in the native picker. Desktop
+  grants survive reconnection for devices with a readable serial number.
+  Android grants last for the current attachment. Apps can revoke a grant with
+  `device.forget()`. [WebUSB guide](docs/webusb.md)
+
+### Web Bluetooth
+
+- Discover included GATT services, read and write descriptors, and address
+  attributes that share a UUID independently. Apps can watch advertisements
+  without opening a GATT connection and listen for changes to adapter
+  availability or discovered services.
+- Show the requesting origin in the native picker and limit access to the
+  services and manufacturer data granted to that origin. The app document and
+  policy-enabled same-origin frames share grants. Each frame has its own
+  session, which ends when the frame navigates, is removed, or loses permission.
+  [Web Bluetooth guide](docs/WEB_BLUETOOTH_STATUS.md)
+
+### Fixed
+
+- Register `fs.watch()` before acknowledging the request so an immediate write
+  produces a watch event. Preserve native event delivery in the parent window
+  after a same-origin iframe is removed.
+- Prevent WebKit stalls when an iframe is removed during libsodium loading.
+  Keep timers and IPC events running in headless windows on macOS 14 and later.
+- Restore Bluetooth access in iOS app documents and handle lowercase Bluetooth
+  IPC route names on Windows.
+- Keep Linux response streams open until WebKit finishes reading them. Report
+  IPC transport failures as `NetworkError` and preserve origins with explicit
+  ports in configured WebView response headers.
+
+### Build and release
+
+- Move Apple Silicon CI and release builds to macOS 15. Collect WebKit process
+  diagnostics when macOS tests stall and install the software TPM transport
+  explicitly for Linux CI.
+
 ## [0.2.1] - 2026-10-29
 
 ### Build and release
