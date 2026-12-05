@@ -295,7 +295,7 @@ jobs:
         if: env.RUN_SELECTED_ARTIFACT == 'true' && runner.os == 'Windows'
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
         with:
-          version: v0.17.0
+          version: v0.20.0
 
       - name: Setup Unix Rust compiler cache
         if: env.RUN_SELECTED_ARTIFACT == 'true' && runner.os != 'Windows'

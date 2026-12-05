@@ -2662,9 +2662,17 @@ test('CI caches dependencies and runs focused platform coverage', () => {
     'native CI should preserve Go build and module caches across runs'
   )
   for (const nativeWorkflow of [workflow, releaseWorkflow, publishWorkflow]) {
+    const steps = nativeWorkflow.split(/^ {6}- name: /m)
+    const setup = steps.find(step => step.startsWith('Setup Windows native compiler cache'))
+    const configure = steps.find(step => step.startsWith('Configure Windows native compiler cache'))
     assert.match(
-      nativeWorkflow,
-      /Setup Windows native compiler cache[\s\S]*mozilla-actions\/sccache-action@[0-9a-f]{40} # v0\.0\.11[\s\S]*version: v0\.17\.0[\s\S]*RUSTC_WRAPPER=sccache[\s\S]*CMAKE_CXX_COMPILER_LAUNCHER=sccache/,
+      setup ?? '',
+      /mozilla-actions\/sccache-action@[0-9a-f]{40} # v0\.0\.11[\s\S]*version: v0\.20\.0\s*$/m,
+      'Windows builds need sccache with Rust response file support for long command lines'
+    )
+    assert.match(
+      configure ?? '',
+      /RUSTC_WRAPPER=sccache[\s\S]*CMAKE_C_COMPILER_LAUNCHER=sccache[\s\S]*CMAKE_CXX_COMPILER_LAUNCHER=sccache/,
       'Windows native builds should cache C, C++, and Rust compiler outputs'
     )
     assert.match(
